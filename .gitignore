@@ -1,0 +1,10 @@
+node_modules/
+client/node_modules/
+data/
+dist-portable/
+runtime/
+graphify-out/
+.env
+*.log
+.DS_Store
+Thumbs.db

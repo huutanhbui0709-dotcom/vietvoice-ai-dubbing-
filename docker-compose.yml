@@ -1,0 +1,14 @@
+services:
+  vietvoice:
+    build: .
+    container_name: vietvoice-studio
+    restart: unless-stopped
+    ports:
+      - "3456:3456"
+    environment:
+      - PORT=3456
+      - DATA_DIR=/app/data
+      - GOOGLE_API_KEYS=${GOOGLE_API_KEYS:-}
+      - TEAM_ACCESS_CODE=${TEAM_ACCESS_CODE:-}
+    volumes:
+      - ./data:/app/data

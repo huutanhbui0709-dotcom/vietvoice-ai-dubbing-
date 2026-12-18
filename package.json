@@ -1,0 +1,22 @@
+{
+  "name": "vietvoice-studio",
+  "version": "1.0.0",
+  "description": "Hệ thống chuyển văn bản tiếng Việt thành giọng nói AI (MP3) nội bộ với Multi-Model Google API Fallback",
+  "type": "module",
+  "scripts": {
+    "dev": "node --watch server/index.js",
+    "dev:all": "node scripts/dev.mjs",
+    "build": "npm --prefix client run build",
+    "start": "node server/index.js",
+    "test": "node --test tests/*.test.js",
+    "package:portable": "powershell -ExecutionPolicy Bypass -File scripts/build-portable.ps1 -Zip"
+  },
+  "dependencies": {
+    "archiver": "^7.0.1",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "mammoth": "^1.8.0",
+    "multer": "^2.5.0"
+  }
+}

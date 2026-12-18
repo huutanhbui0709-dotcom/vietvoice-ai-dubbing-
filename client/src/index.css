@@ -1,0 +1,88 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  ::-webkit-scrollbar-track {
+    background: #0f172a;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: #334155;
+    border-radius: 9999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: #475569;
+  }
+}
+
+@keyframes vvCursorPress {
+  0%, 10% {
+    transform: translate(0px, 0px) scale(1);
+  }
+  24% {
+    transform: translate(-3px, -3px) scale(0.84);
+  }
+  40%, 100% {
+    transform: translate(0px, 0px) scale(1);
+  }
+}
+
+@keyframes vvClickRipple1 {
+  0%, 16% {
+    transform: scale(0.22);
+    opacity: 0;
+  }
+  24% {
+    transform: scale(0.35);
+    opacity: 0.95;
+  }
+  72% {
+    transform: scale(1.25);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.25);
+    opacity: 0;
+  }
+}
+
+@keyframes vvClickRipple2 {
+  0%, 26% {
+    transform: scale(0.25);
+    opacity: 0;
+  }
+  36% {
+    transform: scale(0.5);
+    opacity: 0.75;
+  }
+  92% {
+    transform: scale(1.75);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.75);
+    opacity: 0;
+  }
+}
+
+.vv-cursor-press {
+  transform-box: fill-box;
+  transform-origin: 0px 0px;
+  animation: vvCursorPress 1.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.vv-click-ripple-1 {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: vvClickRipple1 1.2s ease-out infinite;
+}
+
+.vv-click-ripple-2 {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: vvClickRipple2 1.2s ease-out infinite;
+}
