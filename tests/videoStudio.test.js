@@ -557,5 +557,33 @@ with zipfile.ZipFile(sys.argv[1], 'r') as zf:
     const proj = getVideoProjectById(projectId);
     assert.ok(proj.hasMasterVoiceMp3);
     assert.ok(proj.masterVoiceVersion > 0);
+
+    // Regression: a newer drag arriving mid-FFmpeg must NEVER be overwritten back to old startSec
+    const firstVersion = proj.masterVoiceVersion;
+    const p1 = syncMasterVoiceForProject(projectId);
+    db.prepare(`UPDATE video_projects SET segments_json = ? WHERE id = ?`).run(
+      JSON.stringify([
+        {
+          id: 's1',
+          index: 1,
+          startSec: 12.0,
+          endSec: 15.0,
+          subtitleText: 'Hiển thị thông báo thành công!',
+          spokenText: 'Hiển thị thông báo thành công!',
+          wavPath,
+          rawDurationSec: 1.0
+        }
+      ]),
+      projectId
+    );
+    const p2 = syncMasterVoiceForProject(projectId);
+    await Promise.all([p1, p2]);
+
+    const afterProj = getVideoProjectById(projectId);
+    assert.equal(afterProj.segments[0].startSec, 12);
+    assert.equal(afterProj.segments[0].endSec, 15);
+    assert.ok(afterProj.masterVoiceVersion > firstVersion);
+    const updatedSrt = fs.readFileSync(res.srtPath, 'utf8');
+    assert.ok(updatedSrt.includes('00:00:12,000 --> 00:00:15,000'));
   });
 });

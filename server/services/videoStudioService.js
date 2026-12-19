@@ -372,6 +372,25 @@ async function getSpeedFittedWavPath(wavPath, extraSpeed) {
   return fittedPath;
 }
 
+let lastMasterVoiceTs = 0;
+
+function nextVersionedVoiceTs() {
+  const now = Date.now();
+  lastMasterVoiceTs = now > lastMasterVoiceTs ? now : lastMasterVoiceTs + 1;
+  return lastMasterVoiceTs;
+}
+
+function scheduleFileCleanup(paths = []) {
+  const unique = [...new Set(paths.filter(Boolean))];
+  if (unique.length === 0) return;
+  const t = setTimeout(() => {
+    for (const p of unique) {
+      fs.promises.unlink(p).catch(() => {});
+    }
+  }, 4000);
+  t.unref?.();
+}
+
 /**
  * Sample-accurate 24kHz PCM timeline assembler: places all voiceover segments at their exact
  * effectiveStartSec timestamps without FFmpeg multi-input amix volume drops or CLI length limits.
@@ -379,7 +398,8 @@ async function getSpeedFittedWavPath(wavPath, extraSpeed) {
 export async function assembleMasterVoiceTrack({
   projectId,
   scheduledSegments,
-  totalDurationSec
+  totalDurationSec,
+  trimTrailingSilence = false
 }) {
   const readySegs = scheduledSegments.filter((s) => s.wavPath && fs.existsSync(s.wavPath));
   if (readySegs.length === 0) {
@@ -387,7 +407,9 @@ export async function assembleMasterVoiceTrack({
   }
 
   const maxSegEnd = Math.max(...readySegs.map((s) => Number(s.effectiveEndSec || 0)), 1);
-  const timelineSec = Math.max(Number(totalDurationSec || 0), maxSegEnd) + 0.25;
+  const timelineSec = trimTrailingSilence
+    ? maxSegEnd + 0.5
+    : Math.max(Number(totalDurationSec || 0), maxSegEnd) + 0.25;
   const totalSamples = Math.ceil(timelineSec * SAMPLE_RATE);
   const masterSamples = new Int32Array(totalSamples);
   const fadeSamples = Math.floor(0.008 * SAMPLE_RATE); // 8ms anti-click micro-fade
@@ -420,9 +442,12 @@ export async function assembleMasterVoiceTrack({
     outPcm.writeInt16LE(clamped, i * 2);
   }
 
-  const rawMasterWav = path.join(OUTPUTS_DIR, `vid_${projectId}_voice_raw.wav`);
-  const normMasterWav = path.join(OUTPUTS_DIR, `vid_${projectId}_voice.wav`);
-  const normMasterMp3 = path.join(OUTPUTS_DIR, `vid_${projectId}_voice.mp3`);
+  // Unique versioned filenames prevent Windows EBUSY/Permission denied locks while browser streams previous audio
+  const verTs = nextVersionedVoiceTs();
+  const verTag = `${verTs}_${crypto.randomUUID().slice(0, 6)}`;
+  const rawMasterWav = path.join(OUTPUTS_DIR, `vid_${projectId}_voice_raw_${verTag}.wav`);
+  const normMasterWav = path.join(OUTPUTS_DIR, `vid_${projectId}_voice_${verTag}.wav`);
+  const normMasterMp3 = path.join(OUTPUTS_DIR, `vid_${projectId}_voice_${verTag}.mp3`);
 
   await fs.promises.writeFile(rawMasterWav, createWavBufferFromPcm(outPcm, SAMPLE_RATE));
 
@@ -454,74 +479,111 @@ export async function assembleMasterVoiceTrack({
     fs.promises.unlink(rawMasterWav).catch(() => {});
   }
 
-  return { masterWavPath: normMasterWav, masterMp3Path: normMasterMp3 };
+  return { masterWavPath: normMasterWav, masterMp3Path: normMasterMp3, version: verTs };
 }
 
-const masterSyncLocks = new Map();
+const masterSyncStates = new Map();
 
 /**
- * Re-assemble master-voice.mp3/wav & output.srt from already-cached segment WAVs whenever
- * segment timestamps, freeze intervals, or fitMode/maxAutoSpeed change (fast, 0 TTS calls).
+ * Re-assemble preview master-voice.mp3/wav & output.srt in the background from already-cached segment WAVs.
+ * - Coalesces rapid consecutive drags into a single trailing re-run on the latest DB row.
+ * - NEVER overwrites segments_json (so slow FFmpeg encodes can never revert a newer drag).
+ * - Uses versioned filenames + broadcasts SSE when the fresh audio is ready.
  */
 export async function syncMasterVoiceForProject(projectId) {
-  const prev = masterSyncLocks.get(projectId) || Promise.resolve();
-  const run = prev
-    .catch(() => {})
-    .then(async () => {
-      const row = db.prepare('SELECT * FROM video_projects WHERE id = ?').get(projectId);
-      if (!row) return null;
-      if (row.status === 'synthesizing' || row.status === 'rendering') return null;
-
-      let config = { ...DEFAULT_EDITOR_CONFIG };
-      let segments = [];
-      try {
-        config = { ...DEFAULT_EDITOR_CONFIG, ...JSON.parse(row.editor_config_json || '{}') };
-      } catch {}
-      try {
-        segments = JSON.parse(row.segments_json || '[]');
-      } catch {}
-
-      const hydrated = hydrateSegmentsFromCache(segments, config, row.locked_model_id);
-      const totalTimelineDur = getEditedTimelineDurationSec(
-        row.video_duration_sec,
-        config.freezeEffects
-      );
-      const scheduled = computeTimelineSchedule(hydrated, config, totalTimelineDur);
-      const hasReady = scheduled.some((s) => s.wavPath && fs.existsSync(s.wavPath));
-      if (!hasReady) return null;
-
-      const { masterWavPath, masterMp3Path } = await assembleMasterVoiceTrack({
-        projectId,
-        scheduledSegments: scheduled,
-        totalDurationSec: totalTimelineDur
-      });
-
-      const srtPath = path.join(OUTPUTS_DIR, `vid_${projectId}.srt`);
-      await fs.promises.writeFile(srtPath, exportSegmentsToSrt(scheduled), 'utf8');
-
-      db.prepare(`
-        UPDATE video_projects
-        SET segments_json = ?, master_voice_wav = ?, master_voice_mp3 = ?, output_srt = ?, updated_at = ?
-        WHERE id = ?
-      `).run(
-        JSON.stringify(scheduled),
-        masterWavPath,
-        masterMp3Path,
-        srtPath,
-        nowIso(),
-        projectId
-      );
-      return { masterWavPath, masterMp3Path, srtPath };
-    });
-
-  masterSyncLocks.set(projectId, run);
-  try {
-    return await run;
-  } finally {
-    if (masterSyncLocks.get(projectId) === run) {
-      masterSyncLocks.delete(projectId);
-    }
+  let state = masterSyncStates.get(projectId);
+  if (state?.running) {
+    state.rerun = true;
+    return state.promise;
   }
+
+  state = { running: true, rerun: false, promise: null };
+  masterSyncStates.set(projectId, state);
+
+  state.promise = (async () => {
+    let lastResult = null;
+    try {
+      do {
+        state.rerun = false;
+        const row = db.prepare('SELECT * FROM video_projects WHERE id = ?').get(projectId);
+        if (!row) break;
+        if (row.status === 'synthesizing' || row.status === 'rendering') break;
+
+        const snapshotSegmentsJson = row.segments_json;
+        const snapshotConfigJson = row.editor_config_json;
+
+        let config = { ...DEFAULT_EDITOR_CONFIG };
+        let segments = [];
+        try {
+          config = { ...DEFAULT_EDITOR_CONFIG, ...JSON.parse(snapshotConfigJson || '{}') };
+        } catch {}
+        try {
+          segments = JSON.parse(snapshotSegmentsJson || '[]');
+        } catch {}
+
+        const hydrated = hydrateSegmentsFromCache(segments, config, row.locked_model_id);
+        const totalTimelineDur = getEditedTimelineDurationSec(
+          row.video_duration_sec,
+          config.freezeEffects
+        );
+        const scheduled = computeTimelineSchedule(hydrated, config, totalTimelineDur);
+        const hasReady = scheduled.some((s) => s.wavPath && fs.existsSync(s.wavPath));
+        if (!hasReady) break;
+
+        const { masterWavPath, masterMp3Path } = await assembleMasterVoiceTrack({
+          projectId,
+          scheduledSegments: scheduled,
+          totalDurationSec: totalTimelineDur,
+          trimTrailingSilence: true
+        });
+
+        const srtPath = path.join(OUTPUTS_DIR, `vid_${projectId}.srt`);
+        await fs.promises.writeFile(srtPath, exportSegmentsToSrt(scheduled), 'utf8');
+
+        // Re-check DB right before updating pointers so we never clobber a newer edit or busy render
+        const latestRow = db.prepare('SELECT * FROM video_projects WHERE id = ?').get(projectId);
+        if (!latestRow || latestRow.status === 'synthesizing' || latestRow.status === 'rendering') {
+          scheduleFileCleanup([masterWavPath, masterMp3Path]);
+          break;
+        }
+
+        const prevFiles = [];
+        if (latestRow.master_voice_wav && latestRow.master_voice_wav !== masterWavPath) {
+          prevFiles.push(latestRow.master_voice_wav);
+        }
+        if (latestRow.master_voice_mp3 && latestRow.master_voice_mp3 !== masterMp3Path) {
+          prevFiles.push(latestRow.master_voice_mp3);
+        }
+
+        // Only update audio/SRT pointers — NEVER overwrite segments_json or raw_script!
+        db.prepare(`
+          UPDATE video_projects
+          SET master_voice_wav = ?, master_voice_mp3 = ?, output_srt = ?
+          WHERE id = ?
+        `).run(masterWavPath, masterMp3Path, srtPath, projectId);
+
+        scheduleFileCleanup(prevFiles);
+        lastResult = { masterWavPath, masterMp3Path, srtPath };
+
+        if (
+          latestRow.segments_json !== snapshotSegmentsJson ||
+          latestRow.editor_config_json !== snapshotConfigJson
+        ) {
+          state.rerun = true;
+        } else {
+          emitProjectUpdate(projectId);
+        }
+      } while (state.rerun);
+      return lastResult;
+    } finally {
+      state.running = false;
+      if (masterSyncStates.get(projectId) === state) {
+        masterSyncStates.delete(projectId);
+      }
+    }
+  })();
+
+  return state.promise;
 }
 
 function buildSegmentCacheKey({ modelId, text, voiceId, styleId, baseSpeed }) {
@@ -809,11 +871,16 @@ export async function synthesizeVideoProjectSegments(
     const { masterWavPath, masterMp3Path } = await assembleMasterVoiceTrack({
       projectId,
       scheduledSegments: scheduled,
-      totalDurationSec: totalTimelineDur
+      totalDurationSec: totalTimelineDur,
+      trimTrailingSilence: true
     });
 
     const srtPath = path.join(OUTPUTS_DIR, `vid_${projectId}.srt`);
     await fs.promises.writeFile(srtPath, exportSegmentsToSrt(scheduled), 'utf8');
+
+    const prevFiles = [];
+    if (row.master_voice_wav && row.master_voice_wav !== masterWavPath) prevFiles.push(row.master_voice_wav);
+    if (row.master_voice_mp3 && row.master_voice_mp3 !== masterMp3Path) prevFiles.push(row.master_voice_mp3);
 
     db.prepare(`
       UPDATE video_projects
@@ -831,6 +898,7 @@ export async function synthesizeVideoProjectSegments(
       nowIso(),
       projectId
     );
+    scheduleFileCleanup(prevFiles);
     emitProjectUpdate(projectId);
   } catch (err) {
     db.prepare(`
@@ -1546,6 +1614,14 @@ export async function renderVideoProjectMp4(projectId) {
     const srtPath = path.join(OUTPUTS_DIR, `vid_${projectId}.srt`);
     await fs.promises.writeFile(srtPath, exportSegmentsToSrt(scheduled), 'utf8');
 
+    const prevVoiceFiles = [];
+    if (row.master_voice_wav && row.master_voice_wav !== masterWavPath) {
+      prevVoiceFiles.push(row.master_voice_wav);
+    }
+    if (row.master_voice_mp3 && row.master_voice_mp3 !== masterMp3Path) {
+      prevVoiceFiles.push(row.master_voice_mp3);
+    }
+
     db.prepare(`
       UPDATE video_projects
       SET status = 'completed', progress = 100,
@@ -1563,6 +1639,7 @@ export async function renderVideoProjectMp4(projectId) {
       nowIso(),
       projectId
     );
+    scheduleFileCleanup(prevVoiceFiles);
     emitProjectUpdate(projectId);
   } catch (err) {
     db.prepare(`
@@ -1605,7 +1682,9 @@ export function formatVideoProjectRow(row) {
   let outputMp4Version = 0;
   if (hasMasterVoiceMp3) {
     try {
-      masterVoiceVersion = Math.floor(fs.statSync(row.master_voice_mp3).mtimeMs);
+      const m = String(row.master_voice_mp3).match(/_voice_(\d+)_/);
+      const tsFromName = m ? Number(m[1]) : 0;
+      masterVoiceVersion = Math.max(tsFromName, Math.floor(fs.statSync(row.master_voice_mp3).mtimeMs));
     } catch {}
   }
   if (hasOutputMp4) {

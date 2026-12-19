@@ -182,10 +182,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload)
     }),
-  updateVideoProject: (id, payload) =>
+  updateVideoProject: (id, payload, extraOptions = {}) =>
     request(`/api/video-projects/${id}`, {
       method: 'PUT',
-      body: JSON.stringify(payload)
+      body: JSON.stringify(payload),
+      ...extraOptions
     }),
   synthesizeVideoProject: (id, payload = {}) =>
     request(`/api/video-projects/${id}/synthesize`, {

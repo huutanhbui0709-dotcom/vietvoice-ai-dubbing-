@@ -442,25 +442,31 @@ router.put('/:id', async (req, res) => {
     req.params.id
   );
 
-  // Re-assemble preview master-voice.mp3 & output.srt immediately when segment timing / freeze / fitMode changed
-  if (
+  // Trigger non-blocking background audio re-sync after DB is already committed (so PUT returns in ~5ms)
+  const willSyncAudio =
     timingChanged &&
     row.status !== 'synthesizing' &&
     row.status !== 'rendering' &&
-    nextSegments.some((s) => s.wavPath && fs.existsSync(s.wavPath))
-  ) {
-    try {
-      await syncMasterVoiceForProject(req.params.id);
-    } catch (err) {
-      console.error(`[VideoProject ${req.params.id}] syncMasterVoice error:`, err);
-    }
-  }
+    nextSegments.some((s) => s.wavPath && fs.existsSync(s.wavPath));
 
   emitProjectUpdate(req.params.id, { sourceClientId: req.get('x-client-id') || '' });
   if (title !== row.title || nextIsShared !== Number(row.is_shared || 0)) {
     emitVideoListChanged(req.params.id);
   }
-  res.json({ project: withProjectManage(getVideoProjectById(req.params.id), req) });
+
+  if (willSyncAudio) {
+    const pid = req.params.id;
+    setImmediate(() => {
+      syncMasterVoiceForProject(pid).catch((err) => {
+        console.error(`[VideoProject ${pid}] syncMasterVoice error:`, err);
+      });
+    });
+  }
+
+  res.json({
+    project: withProjectManage(getVideoProjectById(req.params.id), req),
+    syncingAudio: willSyncAudio
+  });
 });
 
 router.post('/:id/synthesize', (req, res) => {
@@ -554,6 +560,7 @@ router.get('/:id/master-voice.mp3', (req, res) => {
     return res.status(404).json({ error: 'Chưa có file âm thanh lồng tiếng tổng hợp.' });
   }
   res.setHeader('Content-Type', 'audio/mpeg');
+  res.setHeader('Cache-Control', 'no-store');
   if (req.query.download === '1') {
     res.setHeader(
       'Content-Disposition',

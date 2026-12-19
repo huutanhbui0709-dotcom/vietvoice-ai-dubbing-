@@ -303,6 +303,7 @@ export default function VideoStudioTab({ bootstrap }) {
   const [parsingMode, setParsingMode] = useState(''); // '' | 'ai' | 'heuristic'
   const [parseInfo, setParseInfo] = useState(null);
   const [savingEdits, setSavingEdits] = useState(false);
+  const [syncingAudio, setSyncingAudio] = useState(false);
   const [regeneratingSegId, setRegeneratingSegId] = useState(null);
   const [playingSegId, setPlayingSegId] = useState(null);
   const [exportingCapCut, setExportingCapCut] = useState(false);
@@ -406,8 +407,11 @@ export default function VideoStudioTab({ bootstrap }) {
   const saveSeqRef = useRef(0);
   const pendingPatchRef = useRef({});
   const mediaVersionRef = useRef(Date.now());
+  const projectRef = useRef(null);
   const projectIdRef = useRef('');
   const prevProjectStatusRef = useRef('');
+  const syncingAudioTimerRef = useRef(null);
+  projectRef.current = project;
 
   function mergeServerProject(prev, incoming) {
     if (!incoming) return prev;
@@ -486,6 +490,11 @@ export default function VideoStudioTab({ bootstrap }) {
 
           const prevStatus = prevProjectStatusRef.current;
           prevProjectStatusRef.current = updated.status || '';
+
+          if (updated.masterVoiceVersion) {
+            clearTimeout(syncingAudioTimerRef.current);
+            setSyncingAudio(false);
+          }
 
           setProject((prev) => {
             const merged = mergeServerProject(prev, updated);
@@ -930,12 +939,15 @@ export default function VideoStudioTab({ bootstrap }) {
       editorConfig: prevSnap.editorConfig
     }));
     lastUndoTagRef.current = { key: '', time: 0 };
-    scheduleSaveProject({
-      rawScript: prevSnap.rawScript,
-      segments: prevSnap.segments,
-      stickers: prevSnap.stickers || [],
-      editorConfig: prevSnap.editorConfig
-    });
+    scheduleSaveProject(
+      {
+        rawScript: prevSnap.rawScript,
+        segments: prevSnap.segments,
+        stickers: prevSnap.stickers || [],
+        editorConfig: prevSnap.editorConfig
+      },
+      { immediate: true }
+    );
   }, [project, rawScript, undoStack]);
 
   const handleRedo = useCallback(() => {
@@ -958,12 +970,15 @@ export default function VideoStudioTab({ bootstrap }) {
       editorConfig: nextSnap.editorConfig
     }));
     lastUndoTagRef.current = { key: '', time: 0 };
-    scheduleSaveProject({
-      rawScript: nextSnap.rawScript,
-      segments: nextSnap.segments,
-      stickers: nextSnap.stickers || [],
-      editorConfig: nextSnap.editorConfig
-    });
+    scheduleSaveProject(
+      {
+        rawScript: nextSnap.rawScript,
+        segments: nextSnap.segments,
+        stickers: nextSnap.stickers || [],
+        editorConfig: nextSnap.editorConfig
+      },
+      { immediate: true }
+    );
   }, [project, rawScript, redoStack]);
 
   async function handleParseScript(mode) {
@@ -992,18 +1007,29 @@ export default function VideoStudioTab({ bootstrap }) {
     }
   }
 
-  function scheduleSaveProject(patch) {
-    if (!project) return;
-    const projectId = project.id;
+  function scheduleSaveProject(patch, { immediate = false } = {}) {
+    const activeProject = projectRef.current || project;
+    if (!activeProject) return;
+    const projectId = activeProject.id;
     pendingPatchRef.current = { ...pendingPatchRef.current, ...patch };
     clearTimeout(saveTimerRef.current);
     const seq = ++saveSeqRef.current;
     setSavingEdits(true);
-    saveTimerRef.current = setTimeout(async () => {
+
+    const runSave = async () => {
       const payload = pendingPatchRef.current;
       pendingPatchRef.current = {};
+      if (!payload || Object.keys(payload).length === 0) {
+        if (seq === saveSeqRef.current) setSavingEdits(false);
+        return;
+      }
       try {
         const res = await api.updateVideoProject(projectId, payload);
+        if (res?.syncingAudio) {
+          setSyncingAudio(true);
+          clearTimeout(syncingAudioTimerRef.current);
+          syncingAudioTimerRef.current = setTimeout(() => setSyncingAudio(false), 12000);
+        }
         if (seq !== saveSeqRef.current) return;
         if (payload.stickers && !Array.isArray(res?.project?.stickers)) {
           setErrorMsg(
@@ -1033,8 +1059,31 @@ export default function VideoStudioTab({ bootstrap }) {
       } finally {
         if (seq === saveSeqRef.current) setSavingEdits(false);
       }
-    }, 450);
+    };
+
+    if (immediate) {
+      runSave();
+    } else {
+      saveTimerRef.current = setTimeout(runSave, 450);
+    }
   }
+
+  // Flush any pending debounced edits cleanly on page reload/close so nothing reverts
+  useEffect(() => {
+    const onBeforeUnload = () => {
+      const pid = projectIdRef.current;
+      const payload = pendingPatchRef.current;
+      if (!pid || !payload || Object.keys(payload).length === 0) return;
+      clearTimeout(saveTimerRef.current);
+      pendingPatchRef.current = {};
+      api.updateVideoProject(pid, payload, { keepalive: true }).catch(() => {});
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => {
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      clearTimeout(syncingAudioTimerRef.current);
+    };
+  }, []);
 
   function updateConfigField(field, value) {
     if (!project) return;
@@ -1116,11 +1165,14 @@ export default function VideoStudioTab({ bootstrap }) {
     if (previewMode === 'final') setPreviewMode('sync');
     requestAnimationFrame(() => scrollSegmentIntoList(newGuideSeg.id));
 
-    scheduleSaveProject({
-      segments: nextSegments,
-      stickers: nextStickers,
-      editorConfig: nextConfig
-    });
+    scheduleSaveProject(
+      {
+        segments: nextSegments,
+        stickers: nextStickers,
+        editorConfig: nextConfig
+      },
+      { immediate: true }
+    );
   }
 
   function handleUpdateFreezeDuration(freezeId, nextDurationRaw) {
@@ -1267,9 +1319,10 @@ export default function VideoStudioTab({ bootstrap }) {
     if (previewMode === 'final') setPreviewMode('sync');
   }
 
-  function updateSegmentField(segId, patch) {
-    if (!project) return;
-    const seg = project.segments.find((s) => s.id === segId);
+  function updateSegmentField(segId, patch, { immediate = false } = {}) {
+    const activeProject = projectRef.current || project;
+    if (!activeProject) return;
+    const seg = (activeProject.segments || []).find((s) => s.id === segId);
     if (!seg) return;
     recordUndoSnapshot(`Sửa đoạn #${seg.index || ''}`, `seg:${segId}`);
 
@@ -1297,7 +1350,7 @@ export default function VideoStudioTab({ bootstrap }) {
       nextPatch.slotDurationSec = nextSlot;
       nextPatch.effectiveStartSec = nextPatch.startSec;
       if (seg.hasAudio && seg.rawDurationSec > 0) {
-        const maxSpd = Number(project.editorConfig?.maxAutoSpeed || 1.45);
+        const maxSpd = Number(activeProject.editorConfig?.maxAutoSpeed || 1.45);
         const needSpd =
           seg.rawDurationSec > nextSlot + 0.04
             ? Math.min(maxSpd, seg.rawDurationSec / nextSlot)
@@ -1311,7 +1364,7 @@ export default function VideoStudioTab({ bootstrap }) {
       }
     }
 
-    let nextSegments = project.segments.map((s) =>
+    let nextSegments = (activeProject.segments || []).map((s) =>
       s.id === segId ? { ...s, ...nextPatch } : s
     );
     if (nextPatch.startSec !== undefined) {
@@ -1321,14 +1374,15 @@ export default function VideoStudioTab({ bootstrap }) {
     }
     setProject((prev) => ({ ...prev, segments: nextSegments }));
     if (previewMode === 'final') setPreviewMode('sync');
-    scheduleSaveProject({ segments: nextSegments });
+    scheduleSaveProject({ segments: nextSegments }, { immediate });
   }
 
   function addNewSegment({ atPlayhead = false } = {}) {
-    if (!project) return;
+    const activeProject = projectRef.current || project;
+    if (!activeProject) return;
     recordUndoSnapshot('Thêm phân đoạn mới');
-    const maxDur = Math.max(0, (project.videoDurationSec || 0) + totalFreezeSec);
-    const segs = project.segments || [];
+    const maxDur = Math.max(0, (activeProject.videoDurationSec || 0) + totalFreezeSec);
+    const segs = activeProject.segments || [];
     let start;
     if (atPlayhead || segs.length === 0) {
       start = Number(Math.max(0, atPlayhead ? playheadSec : 0).toFixed(2));
@@ -1354,7 +1408,7 @@ export default function VideoStudioTab({ bootstrap }) {
     setProject((prev) => ({ ...prev, segments: nextSegments }));
     setSelectedSegId(newSeg.id);
     if (previewMode === 'final') setPreviewMode('sync');
-    scheduleSaveProject({ segments: nextSegments });
+    scheduleSaveProject({ segments: nextSegments }, { immediate: true });
     requestAnimationFrame(() => {
       scrollSegmentIntoList(newSeg.id);
       scrollTimelineToSec(newSeg.startSec);
@@ -1368,15 +1422,16 @@ export default function VideoStudioTab({ bootstrap }) {
   }
 
   function handleDeleteSegment(segId) {
-    if (!project) return;
-    const seg = project.segments.find((s) => s.id === segId);
+    const activeProject = projectRef.current || project;
+    if (!activeProject) return;
+    const seg = (activeProject.segments || []).find((s) => s.id === segId);
     recordUndoSnapshot(`Xóa đoạn #${seg?.index || ''}`);
-    const nextSegments = project.segments
+    const nextSegments = (activeProject.segments || [])
       .filter((s) => s.id !== segId)
       .map((s, idx) => ({ ...s, index: idx + 1 }));
     setProject((prev) => ({ ...prev, segments: nextSegments }));
     if (previewMode === 'final') setPreviewMode('sync');
-    scheduleSaveProject({ segments: nextSegments });
+    scheduleSaveProject({ segments: nextSegments }, { immediate: true });
   }
 
   function handleAddSticker(type, dropCoords = null) {
@@ -1403,18 +1458,19 @@ export default function VideoStudioTab({ bootstrap }) {
     setProject((prev) => ({ ...prev, stickers: nextStickers }));
     setSelectedStickerId(newStk.id);
     if (previewMode === 'final') setPreviewMode('sync');
-    scheduleSaveProject({ stickers: nextStickers });
+    scheduleSaveProject({ stickers: nextStickers }, { immediate: true });
   }
 
-  function handleUpdateSticker(stickerId, patch) {
-    if (!project) return;
+  function handleUpdateSticker(stickerId, patch, { immediate = false } = {}) {
+    const activeProject = projectRef.current || project;
+    if (!activeProject) return;
     recordUndoSnapshot('Chỉnh sticker', `stk:${stickerId}`);
-    const nextStickers = (project.stickers || []).map((s) =>
+    const nextStickers = (activeProject.stickers || []).map((s) =>
       s.id === stickerId ? { ...s, ...patch } : s
     );
     setProject((prev) => ({ ...prev, stickers: nextStickers }));
     if (previewMode === 'final') setPreviewMode('sync');
-    scheduleSaveProject({ stickers: nextStickers });
+    scheduleSaveProject({ stickers: nextStickers }, { immediate });
   }
 
   function startTimelineItemDrag(e, { kind, item, mode, totalDur, label }) {
@@ -1486,11 +1542,11 @@ export default function VideoStudioTab({ bootstrap }) {
       if (kind === 'segment') {
         setSelectedSegId(item.id);
         if (previewMode === 'final') setPreviewMode('sync');
-        updateSegmentField(item.id, { startSec: latestStart, endSec: latestEnd });
+        updateSegmentField(item.id, { startSec: latestStart, endSec: latestEnd }, { immediate: true });
       } else if (kind === 'sticker') {
         setSelectedStickerId(item.id);
         if (previewMode === 'final') setPreviewMode('sync');
-        handleUpdateSticker(item.id, { startSec: latestStart, endSec: latestEnd });
+        handleUpdateSticker(item.id, { startSec: latestStart, endSec: latestEnd }, { immediate: true });
       }
     };
 
@@ -1510,7 +1566,7 @@ export default function VideoStudioTab({ bootstrap }) {
     const nextStickers = [...(project.stickers || []), copy];
     setProject((prev) => ({ ...prev, stickers: nextStickers }));
     setSelectedStickerId(copy.id);
-    scheduleSaveProject({ stickers: nextStickers });
+    scheduleSaveProject({ stickers: nextStickers }, { immediate: true });
   }
 
   function handleDeleteSticker(stickerId) {
@@ -1519,7 +1575,7 @@ export default function VideoStudioTab({ bootstrap }) {
     const nextStickers = (project.stickers || []).filter((s) => s.id !== stickerId);
     setProject((prev) => ({ ...prev, stickers: nextStickers }));
     if (selectedStickerId === stickerId) setSelectedStickerId(null);
-    scheduleSaveProject({ stickers: nextStickers });
+    scheduleSaveProject({ stickers: nextStickers }, { immediate: true });
   }
 
   async function handleSynthesizeAll(onlySegmentId = null) {
@@ -2250,6 +2306,11 @@ export default function VideoStudioTab({ bootstrap }) {
             <div className="flex flex-wrap items-center gap-1.5">
               {savingEdits ? (
                 <span className="text-[11px] text-slate-400 px-1.5">Đang lưu...</span>
+              ) : syncingAudio ? (
+                <span className="inline-flex items-center gap-1 text-[11px] text-sky-300 bg-sky-500/10 border border-sky-500/30 px-2 py-0.5 rounded-md">
+                  <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                  Đang đồng bộ âm thanh...
+                </span>
               ) : (
                 !isBusy &&
                 project.status !== 'failed' &&
@@ -3138,7 +3199,7 @@ export default function VideoStudioTab({ bootstrap }) {
                                   onBlur={(e) => {
                                     const parsed = parseFlexibleTimeInput(e.target.value, seg.startSec);
                                     if (Math.abs(parsed - Number(seg.startSec || 0)) >= 0.01) {
-                                      updateSegmentField(seg.id, { startSec: parsed });
+                                      updateSegmentField(seg.id, { startSec: parsed }, { immediate: true });
                                     }
                                   }}
                                   className="w-14 bg-slate-900 border border-slate-800 rounded px-1 py-0.5 text-[11px] font-mono text-white text-center"
@@ -3155,7 +3216,7 @@ export default function VideoStudioTab({ bootstrap }) {
                                   onBlur={(e) => {
                                     const parsed = parseFlexibleTimeInput(e.target.value, seg.endSec);
                                     if (Math.abs(parsed - Number(seg.endSec || 0)) >= 0.01) {
-                                      updateSegmentField(seg.id, { endSec: parsed });
+                                      updateSegmentField(seg.id, { endSec: parsed }, { immediate: true });
                                     }
                                   }}
                                   className="w-14 bg-slate-900 border border-slate-800 rounded px-1 py-0.5 text-[11px] font-mono text-white text-center"
@@ -3176,7 +3237,7 @@ export default function VideoStudioTab({ bootstrap }) {
                                         (Number(seg.startSec || 0) + voiceDur).toFixed(2)
                                       );
                                       if (Math.abs(tightEnd - Number(seg.endSec || 0)) >= 0.05) {
-                                        updateSegmentField(seg.id, { endSec: tightEnd });
+                                        updateSegmentField(seg.id, { endSec: tightEnd }, { immediate: true });
                                       }
                                     }}
                                     title={`Độ dài giọng đọc: ${seg.fittedDurationSec.toFixed(1)}s / Khung giờ: ${seg.slotDurationSec.toFixed(1)}s. Bấm để khớp giờ kết thúc gọn thành ${fmtTime(Number(seg.startSec || 0) + Number(seg.fittedDurationSec || seg.rawDurationSec || 0))}`}
