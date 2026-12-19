@@ -304,6 +304,7 @@ export default function VideoStudioTab({ bootstrap }) {
   const [parseInfo, setParseInfo] = useState(null);
   const [savingEdits, setSavingEdits] = useState(false);
   const [regeneratingSegId, setRegeneratingSegId] = useState(null);
+  const [playingSegId, setPlayingSegId] = useState(null);
   const [exportingCapCut, setExportingCapCut] = useState(false);
 
   const [previewMode, setPreviewMode] = useState('sync'); // 'sync' | 'final'
@@ -1459,13 +1460,21 @@ export default function VideoStudioTab({ bootstrap }) {
   }
 
   function playSingleSegmentAudio(seg) {
-    if (!project || !seg.hasAudio) return;
-    if (segPreviewAudioRef.current) {
-      segPreviewAudioRef.current.src = withAuthCode(
-        `/api/video-projects/${project.id}/segments/${seg.id}/audio?v=${mediaVersionRef.current}`
-      );
-      segPreviewAudioRef.current.play().catch(() => {});
+    if (!project || !seg.hasAudio || !segPreviewAudioRef.current) return;
+    const aud = segPreviewAudioRef.current;
+    if (playingSegId === seg.id && !aud.paused) {
+      aud.pause();
+      aud.currentTime = 0;
+      setPlayingSegId(null);
+      return;
     }
+    setPlayingSegId(seg.id);
+    aud.src = withAuthCode(
+      `/api/video-projects/${project.id}/segments/${seg.id}/audio?v=${mediaVersionRef.current}`
+    );
+    aud.play().catch(() => {
+      setPlayingSegId((cur) => (cur === seg.id ? null : cur));
+    });
   }
 
   const stickerTimelineLanes = useMemo(() => {
@@ -1754,7 +1763,12 @@ export default function VideoStudioTab({ bootstrap }) {
           : 'space-y-4 xl:flex-1 xl:overflow-y-auto'
       }
     >
-      <audio ref={segPreviewAudioRef} className="hidden" />
+      <audio
+        ref={segPreviewAudioRef}
+        onEnded={() => setPlayingSegId(null)}
+        onError={() => setPlayingSegId(null)}
+        className="hidden"
+      />
       <input
         ref={videoInputRef}
         type="file"
@@ -2935,10 +2949,22 @@ export default function VideoStudioTab({ bootstrap }) {
                                       e.stopPropagation();
                                       playSingleSegmentAudio(seg);
                                     }}
-                                    className="p-1 rounded bg-slate-800 hover:bg-indigo-600 text-slate-300 hover:text-white transition"
-                                    title="Nghe riêng đoạn giọng này"
+                                    className={`p-1 rounded transition ${
+                                      playingSegId === seg.id
+                                        ? 'bg-emerald-600 text-white ring-1 ring-emerald-300/70 animate-pulse'
+                                        : 'bg-slate-800 hover:bg-indigo-600 text-slate-300 hover:text-white'
+                                    }`}
+                                    title={
+                                      playingSegId === seg.id
+                                        ? 'Đang phát đoạn này — bấm để dừng'
+                                        : 'Nghe riêng đoạn giọng này'
+                                    }
                                   >
-                                    <Play className="w-3 h-3" />
+                                    {playingSegId === seg.id ? (
+                                      <Pause className="w-3 h-3" />
+                                    ) : (
+                                      <Play className="w-3 h-3" />
+                                    )}
                                   </button>
                                 )}
 
