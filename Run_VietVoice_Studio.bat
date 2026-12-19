@@ -7,55 +7,53 @@ set "PORT=3456"
 if not defined MDNS_HOST set "MDNS_HOST=vietvoice.local"
 set "AUTO_GIT_UPDATE=1"
 
-rem Tu dong keo ban cap nhat moi nhat tu GitHub neu dang dung Git
-if exist ".git" (
-  where git >nul 2>&1
-  if not errorlevel 1 (
-    echo [Git] Dang kiem tra cap nhat tu GitHub...
-    git pull --ff-only
-  )
-)
+rem Tu dong keo ban cap nhat tu GitHub va nap lai file .bat de tranh lech byte neu .bat thay doi
+if "%~1"=="--pulled" goto :after_git_pull
+if not exist ".git" goto :after_git_pull
+where git >nul 2>&1
+if errorlevel 1 goto :after_git_pull
+echo [Git] Dang kiem tra cap nhat tu GitHub...
+git pull --ff-only
+"%~f0" --pulled
+exit /b %errorlevel%
 
+:after_git_pull
 rem Tu dong mo cong Firewall (TCP %PORT% + mDNS UDP 5353) neu dang chay quyen Admin
 net session >nul 2>&1
-if %errorlevel%==0 (
+if not errorlevel 1 (
   netsh advfirewall firewall show rule name="VietVoice Studio (%PORT%)" >nul 2>&1
-  if errorlevel 1 (
-    netsh advfirewall firewall add rule name="VietVoice Studio (%PORT%)" dir=in action=allow protocol=TCP localport=%PORT% profile=private,domain >nul 2>&1
-  )
+  if errorlevel 1 netsh advfirewall firewall add rule name="VietVoice Studio (%PORT%)" dir=in action=allow protocol=TCP localport=%PORT% profile=private,domain >nul 2>&1
   netsh advfirewall firewall show rule name="VietVoice Studio mDNS" >nul 2>&1
+  if errorlevel 1 netsh advfirewall firewall add rule name="VietVoice Studio mDNS" dir=in action=allow protocol=UDP localport=5353 profile=private,domain >nul 2>&1
+)
+
+rem Tu dong tai runtime portable (Node.js v22, FFmpeg, Python) neu may chua co
+if exist "%~dp0scripts\bootstrap-runtime.ps1" (
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\bootstrap-runtime.ps1"
   if errorlevel 1 (
-    netsh advfirewall firewall add rule name="VietVoice Studio mDNS" dir=in action=allow protocol=UDP localport=5353 profile=private,domain >nul 2>&1
+    echo [LOI] Khong the tu dong chuan bi runtime! Kiem tra ket noi mang roi thu lai.
+    pause
+    exit /b 1
   )
 )
 
-rem Uu tien runtime portable neu co trong thu muc; neu khong se dung Node he thong hoac tu dong tai Node portable
+rem Uu tien runtime portable neu co trong thu muc; neu khong se dung Node/Python/FFmpeg he thong
 if exist "%~dp0runtime\node\node.exe" (
   set "NODE_EXE=%~dp0runtime\node\node.exe"
   set "PATH=%~dp0runtime\node;%PATH%"
 ) else (
   where node >nul 2>&1
   if errorlevel 1 (
-    echo [Setup] Chua co Node.js. Dang tu dong tai Node.js v22 portable vao thu muc "runtime\node"...
-    powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-      "$ProgressPreference='SilentlyContinue'; $ver='v22.14.0'; $zip=Join-Path $env:TEMP 'node-v22-win-x64.zip'; $ext=Join-Path $env:TEMP 'node-v22-ext'; $dest=Join-Path $PWD 'runtime\node'; New-Item -ItemType Directory -Force -Path (Join-Path $PWD 'runtime') | Out-Null; Invoke-WebRequest -Uri ('https://nodejs.org/dist/' + $ver + '/node-' + $ver + '-win-x64.zip') -OutFile $zip; if (Test-Path $ext) { Remove-Item -Recurse -Force $ext }; Expand-Archive -Path $zip -DestinationPath $ext -Force; $inner=Get-ChildItem -Path $ext -Directory | Select-Object -First 1; if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }; Move-Item -Path $inner.FullName -Destination $dest; Remove-Item -Force $zip; Remove-Item -Recurse -Force $ext"
-    if exist "%~dp0runtime\node\node.exe" (
-      set "NODE_EXE=%~dp0runtime\node\node.exe"
-      set "PATH=%~dp0runtime\node;%PATH%"
-    ) else (
-      echo [LOI] Tu dong tai Node.js that bai! Kiem tra mang hoac cai Node.js v22+.
-      pause
-      exit /b 1
-    )
-  ) else (
-    set "NODE_EXE=node"
+    echo [LOI] Khong tim thay Node.js! Hay kiem tra ket noi mang hoac cai Node.js v22+.
+    pause
+    exit /b 1
   )
+  set "NODE_EXE=node"
 )
 
 if exist "%~dp0runtime\python\python.exe" (
   set "PYTHON_PATH=%~dp0runtime\python\python.exe"
-  set "PYTHONHOME=%~dp0runtime\python"
-  set "PATH=%~dp0runtime\python;%PATH%"
+  set "PATH=%~dp0runtime\python;%~dp0runtime\python\Scripts;%PATH%"
 )
 
 if exist "%~dp0runtime\ffmpeg\ffmpeg.exe" (
@@ -66,7 +64,12 @@ if exist "%~dp0runtime\ffmpeg\ffmpeg.exe" (
 
 if not exist "node_modules" (
   echo [1/2] Dang cai node_modules lan dau...
-  call npm install
+  call npm install --omit=dev
+  if errorlevel 1 (
+    echo [LOI] Cai node_modules that bai!
+    pause
+    exit /b 1
+  )
 )
 if not exist "client\dist\index.html" (
   echo [2/2] Dang build giao dien lan dau...
@@ -96,7 +99,7 @@ start "" cmd /c "timeout /t 2 /nobreak >nul && start http://%MDNS_HOST%:%PORT%"
 if "%errorlevel%"=="42" (
   echo.
   echo [AutoUpdate] Dang khoi dong lai server voi phien ban moi...
-  if not exist "node_modules" call npm install
+  if not exist "node_modules" call npm install --omit=dev
   timeout /t 1 /nobreak >nul
   goto :run_server
 )
