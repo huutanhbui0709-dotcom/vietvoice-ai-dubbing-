@@ -22,6 +22,7 @@ import {
   deleteVideoProject,
   emitProjectUpdate,
   emitVideoListChanged,
+  enqueueVideoSynthesis,
   exportVideoProjectCapCutZip,
   getVideoProjectById,
   hydrateSegmentsFromCache,
@@ -29,7 +30,6 @@ import {
   probeVideoMetadata,
   renderVideoProjectMp4,
   syncMasterVoiceForProject,
-  synthesizeVideoProjectSegments,
   videoEvents
 } from '../services/videoStudioService.js';
 
@@ -342,6 +342,7 @@ router.put('/:id', async (req, res) => {
           endSec: Number(endSec.toFixed(3)),
           subtitleText,
           spokenText,
+          autoFitEnd: Boolean(incoming.autoFitEnd),
           wavPath: keepAudio ? prev.wavPath : '',
           modelId: keepAudio ? prev.modelId : '',
           rawDurationSec: keepAudio ? prev.rawDurationSec : 0
@@ -443,11 +444,12 @@ router.put('/:id', async (req, res) => {
   );
 
   // Trigger non-blocking background audio re-sync after DB is already committed (so PUT returns in ~5ms)
+  // Also runs when the last voiced segment was removed so stale master_voice_mp3 is cleaned up
   const willSyncAudio =
     timingChanged &&
     row.status !== 'synthesizing' &&
     row.status !== 'rendering' &&
-    nextSegments.some((s) => s.wavPath && fs.existsSync(s.wavPath));
+    (nextSegments.some((s) => s.wavPath && fs.existsSync(s.wavPath)) || Boolean(row.master_voice_mp3));
 
   emitProjectUpdate(req.params.id, { sourceClientId: req.get('x-client-id') || '' });
   if (title !== row.title || nextIsShared !== Number(row.is_shared || 0)) {
@@ -470,22 +472,42 @@ router.put('/:id', async (req, res) => {
 });
 
 router.post('/:id/synthesize', (req, res) => {
-  const row = db.prepare('SELECT id, status FROM video_projects WHERE id = ?').get(req.params.id);
+  const row = db
+    .prepare('SELECT id, status, segments_json FROM video_projects WHERE id = ?')
+    .get(req.params.id);
   if (!row) return res.status(404).json({ error: 'Không tìm thấy dự án video.' });
-  if (row.status === 'synthesizing' || row.status === 'rendering') {
-    return res.status(409).json({ error: 'Dự án đang trong tiến trình xử lý, vui lòng đợi.' });
+  if (row.status === 'rendering') {
+    return res.status(409).json({ error: 'Dự án đang xuất video MP4, vui lòng đợi hoàn tất.' });
   }
 
   const skipCache = Boolean(req.body?.skipCache);
   const onlySegmentId = req.body?.onlySegmentId || null;
 
-  setImmediate(() => {
-    synthesizeVideoProjectSegments(req.params.id, { skipCache, onlySegmentId }).catch((err) => {
-      console.error(`[VideoProject ${req.params.id}] synthesize error:`, err);
-    });
+  let segs = [];
+  try {
+    segs = JSON.parse(row.segments_json || '[]');
+  } catch {}
+  if (onlySegmentId) {
+    const target = segs.find((s) => s.id === onlySegmentId);
+    if (!target) {
+      return res.status(400).json({ error: 'Không tìm thấy phân đoạn cần tạo giọng.' });
+    }
+    if (!String(target.spokenText || target.subtitleText || '').trim()) {
+      return res
+        .status(400)
+        .json({ error: 'Vui lòng nhập nội dung lời đọc cho phân đoạn này trước khi tạo giọng.' });
+    }
+  } else if (!segs.some((s) => String(s.spokenText || s.subtitleText || '').trim())) {
+    return res
+      .status(400)
+      .json({ error: 'Vui lòng nhập nội dung lời đọc cho ít nhất 1 phân đoạn trước khi tạo giọng.' });
+  }
+
+  enqueueVideoSynthesis(req.params.id, { skipCache, onlySegmentId }).catch((err) => {
+    console.error(`[VideoProject ${req.params.id}] synthesize error:`, err);
   });
 
-  res.json({ ok: true, project: getVideoProjectById(req.params.id) });
+  res.json({ ok: true, project: withProjectManage(getVideoProjectById(req.params.id), req) });
 });
 
 router.post('/:id/render', (req, res) => {

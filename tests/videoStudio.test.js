@@ -21,6 +21,7 @@ const {
   exportVideoProjectCapCutZip,
   getVideoProjectById,
   hydrateSegmentsFromCache,
+  mergeSynthesizedSegments,
   probeVideoMetadata,
   renderVideoProjectMp4,
   syncMasterVoiceForProject
@@ -585,5 +586,83 @@ with zipfile.ZipFile(sys.argv[1], 'r') as zf:
     assert.ok(afterProj.masterVoiceVersion > firstVersion);
     const updatedSrt = fs.readFileSync(res.srtPath, 'utf8');
     assert.ok(updatedSrt.includes('00:00:12,000 --> 00:00:15,000'));
+
+    // Regression: deleting all voiced segments clears stale master_voice_mp3 cleanly
+    db.prepare(`UPDATE video_projects SET segments_json = '[]' WHERE id = ?`).run(projectId);
+    await syncMasterVoiceForProject(projectId);
+    const emptiedProj = getVideoProjectById(projectId);
+    assert.equal(emptiedProj.hasMasterVoiceMp3, false);
+  });
+
+  it('merges synthesized audio without clobbering concurrently added #6 and auto-fits manual segment endSec', () => {
+    const latestInDb = [
+      {
+        id: 'seg-5',
+        index: 1,
+        startSec: 10.0,
+        endSec: 14.0,
+        autoFitEnd: true,
+        spokenText: 'Đoạn số năm dài tám giây.',
+        subtitleText: 'Đoạn số năm dài tám giây.',
+        wavPath: ''
+      },
+      {
+        id: 'seg-6',
+        index: 2,
+        startSec: 25.0,
+        endSec: 29.0,
+        autoFitEnd: true,
+        spokenText: 'Đoạn số sáu vừa thêm song song.',
+        subtitleText: 'Đoạn số sáu vừa thêm song song.',
+        wavPath: ''
+      }
+    ];
+
+    const synthResults = new Map([
+      [
+        'seg-5',
+        {
+          wavPath: '/tmp/seg5.wav',
+          modelId: 'edge:Edge-Neural',
+          rawDurationSec: 8.2,
+          spokenText: 'Đoạn số năm dài tám giây.'
+        }
+      ]
+    ]);
+
+    const { segments: merged, endExpanded } = mergeSynthesizedSegments(latestInDb, synthResults);
+    assert.equal(merged.length, 2);
+    assert.equal(merged[0].id, 'seg-5');
+    assert.equal(merged[0].wavPath, '/tmp/seg5.wav');
+    assert.equal(merged[0].endSec, 18.2);
+    assert.equal(merged[0].autoFitEnd, false);
+    assert.equal(endExpanded, true);
+    // Concurrently added #6 is 100% preserved
+    assert.equal(merged[1].id, 'seg-6');
+    assert.equal(merged[1].spokenText, 'Đoạn số sáu vừa thêm song song.');
+
+    // Auto-fit must never overlap a closely following segment
+    const tightDb = [
+      {
+        id: 'seg-a',
+        startSec: 10.0,
+        endSec: 12.0,
+        autoFitEnd: true,
+        spokenText: 'Đoạn A',
+        subtitleText: 'Đoạn A'
+      },
+      {
+        id: 'seg-b',
+        startSec: 15.0,
+        endSec: 18.0,
+        spokenText: 'Đoạn B',
+        subtitleText: 'Đoạn B'
+      }
+    ];
+    const tightRes = mergeSynthesizedSegments(
+      tightDb,
+      new Map([['seg-a', { wavPath: '/tmp/a.wav', modelId: 'm', rawDurationSec: 7.0, spokenText: 'Đoạn A' }]])
+    );
+    assert.equal(tightRes.segments[0].endSec, 14.85);
   });
 });

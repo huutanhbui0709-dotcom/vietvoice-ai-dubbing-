@@ -402,6 +402,7 @@ export default function VideoStudioTab({ bootstrap }) {
   const timelineGridRef = useRef(null);
   const suppressTimelineClickRef = useRef(false);
   const rawScriptFocusedRef = useRef(false);
+  const editingSegIdRef = useRef(null);
   const sseRef = useRef(null);
   const saveTimerRef = useRef(null);
   const saveSeqRef = useRef(0);
@@ -435,8 +436,28 @@ export default function VideoStudioTab({ bootstrap }) {
       : Array.isArray(prev.stickers)
         ? prev.stickers
         : [];
+
+    // Protect actively focused segment textarea from being overwritten by SSE progress ticks while user is typing
+    let nextSegments = incoming.segments;
+    const focusedSegId = editingSegIdRef.current;
+    if (focusedSegId && Array.isArray(incoming.segments) && Array.isArray(prev.segments)) {
+      const localFocused = prev.segments.find((s) => s.id === focusedSegId);
+      if (localFocused) {
+        nextSegments = incoming.segments.map((s) =>
+          s.id === focusedSegId
+            ? {
+                ...s,
+                spokenText: localFocused.spokenText,
+                subtitleText: localFocused.subtitleText
+              }
+            : s
+        );
+      }
+    }
+
     return {
       ...incoming,
+      segments: nextSegments,
       stickers: nextStickers
     };
   }
@@ -1327,6 +1348,9 @@ export default function VideoStudioTab({ bootstrap }) {
     recordUndoSnapshot(`Sửa đoạn #${seg.index || ''}`, `seg:${segId}`);
 
     const nextPatch = { ...patch };
+    if (nextPatch.endSec !== undefined) {
+      nextPatch.autoFitEnd = false;
+    }
     if (nextPatch.startSec !== undefined || nextPatch.endSec !== undefined) {
       const nextStart = Math.max(
         0,
@@ -1377,28 +1401,94 @@ export default function VideoStudioTab({ bootstrap }) {
     scheduleSaveProject({ segments: nextSegments }, { immediate });
   }
 
+  function findNonOverlappingSegmentSlot(
+    segs,
+    { atPlayhead = false, playheadSec: curPlayhead = 0, maxDur = 0, defaultDur = 4 } = {}
+  ) {
+    const intervals = (segs || [])
+      .map((s) => {
+        const start = Math.max(
+          0,
+          Math.min(
+            Number(s.startSec || 0),
+            s.hasAudio ? Number(s.effectiveStartSec ?? s.startSec ?? 0) : Number(s.startSec || 0)
+          )
+        );
+        const end = Math.max(
+          start + 0.3,
+          Number(s.endSec || s.startSec || 0),
+          s.hasAudio ? Number(s.effectiveEndSec ?? s.endSec ?? 0) : Number(s.endSec || 0)
+        );
+        return { start, end };
+      })
+      .sort((a, b) => a.start - b.start);
+
+    if (intervals.length === 0) {
+      const start = Number(Math.max(0, atPlayhead ? curPlayhead : 0).toFixed(2));
+      const end =
+        maxDur - start >= 1.2
+          ? Number(Math.min(maxDur, start + defaultDur).toFixed(2))
+          : Number((start + defaultDur).toFixed(2));
+      return { startSec: start, endSec: Math.max(start + 1, end) };
+    }
+
+    if (!atPlayhead) {
+      // Strictly after the furthest existing segment (including any audio overflow) — NEVER jump backwards onto old segments
+      const maxEnd = Math.max(...intervals.map((iv) => iv.end));
+      const start = Number((maxEnd + 0.2).toFixed(2));
+      const end =
+        maxDur - start >= 1.5
+          ? Number(Math.min(maxDur, start + defaultDur).toFixed(2))
+          : Number((start + 3).toFixed(2));
+      return { startSec: start, endSec: Number(Math.max(start + 1, end).toFixed(2)) };
+    }
+
+    // Playhead placement: avoid colliding with any existing segment by advancing cleanly past occupied intervals
+    let candidate = Number(Math.max(0, curPlayhead).toFixed(2));
+    for (let guard = 0; guard < intervals.length + 2; guard++) {
+      const hit = intervals.find((iv) => candidate >= iv.start - 0.15 && candidate < iv.end + 0.15);
+      if (hit) {
+        candidate = Number((hit.end + 0.2).toFixed(2));
+        continue;
+      }
+      const nextIv = intervals.find((iv) => iv.start > candidate);
+      if (nextIv && nextIv.start - candidate < 0.8) {
+        candidate = Number((nextIv.end + 0.2).toFixed(2));
+        continue;
+      }
+      const maxEndBeforeNext = nextIv ? Number((nextIv.start - 0.15).toFixed(2)) : Infinity;
+      const desiredEnd =
+        maxDur - candidate >= 1.5
+          ? Math.min(maxDur, candidate + defaultDur)
+          : candidate + defaultDur;
+      const end = Math.min(desiredEnd, maxEndBeforeNext);
+      return {
+        startSec: candidate,
+        endSec: Number(Math.max(candidate + 0.5, end).toFixed(2))
+      };
+    }
+
+    const fallbackStart = Number((Math.max(...intervals.map((iv) => iv.end)) + 0.2).toFixed(2));
+    return { startSec: fallbackStart, endSec: Number((fallbackStart + 3).toFixed(2)) };
+  }
+
   function addNewSegment({ atPlayhead = false } = {}) {
     const activeProject = projectRef.current || project;
     if (!activeProject) return;
     recordUndoSnapshot('Thêm phân đoạn mới');
     const maxDur = Math.max(0, (activeProject.videoDurationSec || 0) + totalFreezeSec);
     const segs = activeProject.segments || [];
-    let start;
-    if (atPlayhead || segs.length === 0) {
-      start = Number(Math.max(0, atPlayhead ? playheadSec : 0).toFixed(2));
-    } else {
-      const lastEnd = Math.max(...segs.map((s) => Number(s.endSec || s.startSec || 0)));
-      start = Number((lastEnd + 0.2).toFixed(2));
-      if (maxDur > 1 && start >= maxDur - 0.5) {
-        start = Number(Math.max(0, maxDur - 3).toFixed(2));
-      }
-    }
-    const rawEnd = start + 4;
-    const end = maxDur > start + 0.5 ? Math.min(maxDur, rawEnd) : rawEnd;
+    const { startSec, endSec } = findNonOverlappingSegmentSlot(segs, {
+      atPlayhead,
+      playheadSec,
+      maxDur,
+      defaultDur: 4
+    });
     const newSeg = {
       id: safeUuid(),
-      startSec: start,
-      endSec: Number(Math.max(start + 1, end).toFixed(2)),
+      startSec,
+      endSec,
+      autoFitEnd: true,
       subtitleText: '',
       spokenText: ''
     };
@@ -1426,6 +1516,11 @@ export default function VideoStudioTab({ bootstrap }) {
     if (!activeProject) return;
     const seg = (activeProject.segments || []).find((s) => s.id === segId);
     recordUndoSnapshot(`Xóa đoạn #${seg?.index || ''}`);
+    if (playingSegId === segId && segPreviewAudioRef.current) {
+      segPreviewAudioRef.current.pause();
+      segPreviewAudioRef.current.currentTime = 0;
+      setPlayingSegId(null);
+    }
     const nextSegments = (activeProject.segments || [])
       .filter((s) => s.id !== segId)
       .map((s, idx) => ({ ...s, index: idx + 1 }));
@@ -1579,36 +1674,53 @@ export default function VideoStudioTab({ bootstrap }) {
   }
 
   async function handleSynthesizeAll(onlySegmentId = null) {
-    if (!project) return;
+    const activeProject = projectRef.current || project;
+    if (!activeProject) return;
+    const segs = activeProject.segments || [];
+    if (onlySegmentId) {
+      const targetSeg = segs.find((s) => s.id === onlySegmentId);
+      if (!targetSeg || !String(targetSeg.spokenText || targetSeg.subtitleText || '').trim()) {
+        setErrorMsg(
+          `Vui lòng nhập nội dung lời đọc cho đoạn #${targetSeg?.index || ''} trước khi tạo giọng.`
+        );
+        const ta = segmentCardRefs.current.get(onlySegmentId)?.querySelector('textarea');
+        ta?.focus();
+        return;
+      }
+    } else if (!segs.some((s) => String(s.spokenText || s.subtitleText || '').trim())) {
+      setErrorMsg('Vui lòng nhập nội dung lời đọc cho ít nhất 1 phân đoạn trước khi tạo giọng.');
+      return;
+    }
+
     setErrorMsg('');
     if (onlySegmentId) setRegeneratingSegId(onlySegmentId);
     try {
-      // Flush any pending edits immediately before starting synthesis
+      // Flush any pending edits immediately before starting/queuing synthesis
       clearTimeout(saveTimerRef.current);
       pendingPatchRef.current = {};
       saveSeqRef.current += 1;
       const savePayload = onlySegmentId
-        ? { segments: project.segments }
+        ? { segments: segs }
         : {
-            title: project.title,
-            segments: project.segments,
-            stickers: project.stickers || [],
-            editorConfig: project.editorConfig
+            title: activeProject.title,
+            segments: segs,
+            stickers: activeProject.stickers || [],
+            editorConfig: activeProject.editorConfig
           };
-      const saveRes = await api.updateVideoProject(project.id, savePayload);
+      const saveRes = await api.updateVideoProject(activeProject.id, savePayload);
       if (saveRes?.project) {
         setProject((prev) => mergeServerProject(prev, saveRes.project));
-        if (typeof saveRes.project.rawScript === 'string') {
+        if (typeof saveRes.project.rawScript === 'string' && !rawScriptFocusedRef.current) {
           setRawScript(saveRes.project.rawScript);
         }
       }
 
-      const synthRes = await api.synthesizeVideoProject(project.id, { onlySegmentId });
+      const synthRes = await api.synthesizeVideoProject(activeProject.id, { onlySegmentId });
       if (synthRes?.project) {
         setProject((prev) => mergeServerProject(prev, synthRes.project));
       }
       if (!sseRef.current || sseRef.current.readyState === 2) {
-        attachSse(project.id);
+        attachSse(activeProject.id);
       }
     } catch (err) {
       setErrorMsg(err.message);
@@ -3280,20 +3392,75 @@ export default function VideoStudioTab({ bootstrap }) {
                                   </button>
                                 )}
 
-                                <button
-                                  type="button"
-                                  disabled={isBusy || regeneratingSegId === seg.id}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    handleSynthesizeAll(seg.id);
-                                  }}
-                                  className="p-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 transition disabled:opacity-40"
-                                  title="Tạo lại giọng riêng đoạn này"
-                                >
-                                  <RefreshCw
-                                    className={`w-3 h-3 ${regeneratingSegId === seg.id ? 'animate-spin' : ''}`}
-                                  />
-                                </button>
+                                {(() => {
+                                  const isSegActive =
+                                    project.status === 'synthesizing' &&
+                                    (project.activeSynthSegId === seg.id ||
+                                      project.activeSynthSegId === '__all__');
+                                  const isSegQueued =
+                                    Array.isArray(project.queuedSynthSegIds) &&
+                                    (project.queuedSynthSegIds.includes(seg.id) ||
+                                      project.queuedSynthSegIds.includes('__all__'));
+                                  const hasSpoken = Boolean(
+                                    String(seg.spokenText || seg.subtitleText || '').trim()
+                                  );
+                                  const segBtnDisabled =
+                                    project.status === 'rendering' ||
+                                    isSegActive ||
+                                    isSegQueued ||
+                                    regeneratingSegId === seg.id ||
+                                    !hasSpoken;
+                                  return (
+                                    <>
+                                      {isSegActive && (
+                                        <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-200 border border-indigo-400/40">
+                                          Đang tạo...
+                                        </span>
+                                      )}
+                                      {!isSegActive && isSegQueued && (
+                                        <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-200 border border-amber-400/40">
+                                          Đang chờ...
+                                        </span>
+                                      )}
+                                      <button
+                                        type="button"
+                                        disabled={segBtnDisabled}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          handleSynthesizeAll(seg.id);
+                                        }}
+                                        className={`p-1 rounded transition disabled:opacity-40 ${
+                                          isSegActive
+                                            ? 'bg-indigo-600 text-white'
+                                            : isSegQueued
+                                              ? 'bg-amber-600/30 text-amber-200'
+                                              : 'bg-slate-800 hover:bg-slate-700 text-slate-300'
+                                        }`}
+                                        title={
+                                          !hasSpoken
+                                            ? 'Nhập lời đọc trước khi tạo giọng'
+                                            : isSegActive
+                                              ? 'Đang tạo giọng cho đoạn này...'
+                                              : isSegQueued
+                                                ? 'Đoạn này đang xếp hàng chờ tạo giọng'
+                                                : project.status === 'synthesizing'
+                                                  ? 'Xếp hàng tạo giọng cho đoạn này ngay sau đoạn hiện tại'
+                                                  : seg.hasAudio
+                                                    ? 'Tạo lại giọng riêng đoạn này'
+                                                    : 'Tạo giọng cho đoạn này'
+                                        }
+                                      >
+                                        <RefreshCw
+                                          className={`w-3 h-3 ${
+                                            isSegActive || regeneratingSegId === seg.id
+                                              ? 'animate-spin'
+                                              : ''
+                                          }`}
+                                        />
+                                      </button>
+                                    </>
+                                  );
+                                })()}
 
                                 <button
                                   type="button"
@@ -3313,6 +3480,14 @@ export default function VideoStudioTab({ bootstrap }) {
                               rows={2}
                               value={seg.spokenText}
                               placeholder="Nhập lời bình cho phân đoạn mới..."
+                              onFocus={() => {
+                                editingSegIdRef.current = seg.id;
+                              }}
+                              onBlur={() => {
+                                if (editingSegIdRef.current === seg.id) {
+                                  editingSegIdRef.current = null;
+                                }
+                              }}
                               onChange={(e) =>
                                 updateSegmentField(seg.id, {
                                   spokenText: e.target.value,

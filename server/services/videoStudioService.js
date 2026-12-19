@@ -528,7 +528,21 @@ export async function syncMasterVoiceForProject(projectId) {
         );
         const scheduled = computeTimelineSchedule(hydrated, config, totalTimelineDur);
         const hasReady = scheduled.some((s) => s.wavPath && fs.existsSync(s.wavPath));
-        if (!hasReady) break;
+        if (!hasReady) {
+          const prevFiles = [row.master_voice_wav, row.master_voice_mp3].filter(Boolean);
+          if (prevFiles.length > 0 || row.master_voice_mp3 || row.master_voice_wav) {
+            const srtPath = path.join(OUTPUTS_DIR, `vid_${projectId}.srt`);
+            await fs.promises.writeFile(srtPath, exportSegmentsToSrt(scheduled), 'utf8').catch(() => {});
+            db.prepare(`
+              UPDATE video_projects
+              SET master_voice_wav = '', master_voice_mp3 = '', output_srt = ?
+              WHERE id = ?
+            `).run(scheduled.length > 0 ? srtPath : '', projectId);
+            scheduleFileCleanup(prevFiles);
+            emitProjectUpdate(projectId);
+          }
+          break;
+        }
 
         const { masterWavPath, masterMp3Path } = await assembleMasterVoiceTrack({
           projectId,
@@ -706,12 +720,127 @@ export function emitVideoListChanged(projectId = '') {
 }
 
 /**
- * Synthesize all segments of a Video Project with STRICT SINGLE-MODEL LOCKING,
+ * Merge newly synthesized audio bindings into the LATEST segments_json from SQLite
+ * without overwriting concurrently added or edited segments, and auto-fit endSec
+ * for manually added segments (autoFitEnd: true) when open timeline space exists.
+ */
+export function mergeSynthesizedSegments(latestSegments = [], synthesizedById = new Map()) {
+  let endExpanded = false;
+  const sorted = [...(latestSegments || [])]
+    .map((s) => ({ ...s }))
+    .sort((a, b) => Number(a.startSec || 0) - Number(b.startSec || 0));
+
+  for (let i = 0; i < sorted.length; i++) {
+    const seg = sorted[i];
+    const entry = synthesizedById.get(seg.id);
+    if (!entry) continue;
+    const currentText = String(seg.spokenText || seg.subtitleText || '').trim();
+    if (currentText !== entry.spokenText) continue;
+
+    seg.wavPath = entry.wavPath;
+    seg.modelId = entry.modelId;
+    seg.rawDurationSec = entry.rawDurationSec;
+
+    if (seg.autoFitEnd && entry.rawDurationSec > 0) {
+      const startSec = Math.max(0, Number(seg.startSec || 0));
+      let desiredEnd = Number((startSec + entry.rawDurationSec).toFixed(2));
+      const nextSeg = sorted[i + 1] || null;
+      if (nextSeg) {
+        const maxAllowed = Number((Number(nextSeg.startSec || 0) - 0.15).toFixed(2));
+        if (maxAllowed > startSec + 0.3) {
+          desiredEnd = Math.min(desiredEnd, maxAllowed);
+        }
+      }
+      const finalEnd = Number(Math.max(startSec + 0.3, desiredEnd).toFixed(2));
+      if (Math.abs(finalEnd - Number(seg.endSec || 0)) >= 0.05) {
+        seg.endSec = finalEnd;
+        endExpanded = true;
+      }
+      seg.autoFitEnd = false;
+    }
+  }
+
+  return {
+    segments: sorted.map((s, idx) => ({ ...s, index: idx + 1 })),
+    endExpanded
+  };
+}
+
+const synthQueues = new Map();
+
+export function getSynthesisQueueState(projectId) {
+  const q = synthQueues.get(projectId);
+  if (!q || !q.running) {
+    return { activeSynthSegId: null, queuedSynthSegIds: [] };
+  }
+  return {
+    activeSynthSegId: q.activeSegId || null,
+    queuedSynthSegIds: q.items.map((it) => it.onlySegmentId || '__all__')
+  };
+}
+
+export function enqueueVideoSynthesis(projectId, { skipCache = false, onlySegmentId = null } = {}) {
+  let q = synthQueues.get(projectId);
+  if (!q) {
+    q = { running: false, activeSegId: null, items: [], promise: null };
+    synthQueues.set(projectId, q);
+  }
+
+  const targetKey = onlySegmentId || '__all__';
+  const alreadyActive = q.running && q.activeSegId === targetKey && !skipCache;
+  const alreadyQueued = q.items.some((it) => (it.onlySegmentId || '__all__') === targetKey);
+
+  if (!alreadyActive && !alreadyQueued) {
+    if (!onlySegmentId) {
+      // Full-project synthesis supersedes redundant queued single-segment requests
+      q.items = [{ skipCache, onlySegmentId: null }];
+    } else {
+      q.items.push({ skipCache, onlySegmentId });
+    }
+  }
+
+  if (q.running) {
+    emitProjectUpdate(projectId);
+    return q.promise;
+  }
+
+  q.running = true;
+  q.promise = (async () => {
+    try {
+      while (q.items.length > 0) {
+        const nextJob = q.items.shift();
+        q.activeSegId = nextJob.onlySegmentId || '__all__';
+        emitProjectUpdate(projectId);
+        try {
+          await synthesizeVideoProjectSegments(projectId, {
+            ...nextJob,
+            _hasQueuedFollowup: () => q.items.length > 0
+          });
+        } catch (err) {
+          console.error(`[VideoProject ${projectId}] queued synthesize error:`, err);
+        }
+      }
+    } finally {
+      q.running = false;
+      q.activeSegId = null;
+      if (synthQueues.get(projectId) === q) {
+        synthQueues.delete(projectId);
+      }
+      emitProjectUpdate(projectId);
+    }
+  })();
+
+  return q.promise;
+}
+
+/**
+ * Synthesize all (or a single) segment of a Video Project with STRICT SINGLE-MODEL LOCKING,
+ * merge-on-write safety (never overwriting concurrently added/edited segments),
  * compute time-slot sync schedule, and pre-assemble the synced Master Voiceover MP3/WAV.
  */
 export async function synthesizeVideoProjectSegments(
   projectId,
-  { skipCache = false, onlySegmentId = null } = {}
+  { skipCache = false, onlySegmentId = null, _hasQueuedFollowup = null } = {}
 ) {
   const row = db.prepare('SELECT * FROM video_projects WHERE id = ?').get(projectId);
   if (!row) throw new Error('Không tìm thấy dự án video.');
@@ -720,6 +849,23 @@ export async function synthesizeVideoProjectSegments(
   const config = { ...DEFAULT_EDITOR_CONFIG, ...JSON.parse(row.editor_config_json || '{}') };
   if (segments.length === 0) {
     throw new Error('Kịch bản chưa có phân đoạn nào để tạo giọng đọc.');
+  }
+
+  const initialTargets = onlySegmentId
+    ? segments.filter((s) => s.id === onlySegmentId)
+    : segments;
+  if (onlySegmentId && initialTargets.length === 0) {
+    throw new Error('Không tìm thấy phân đoạn cần tạo lại giọng (có thể danh sách vừa thay đổi).');
+  }
+  const nonEmptyTargets = initialTargets.filter((s) =>
+    String(s.spokenText || s.subtitleText || '').trim()
+  );
+  if (nonEmptyTargets.length === 0) {
+    throw new Error(
+      onlySegmentId
+        ? 'Vui lòng nhập nội dung lời đọc cho phân đoạn này trước khi tạo giọng.'
+        : 'Vui lòng nhập nội dung lời đọc cho ít nhất 1 phân đoạn trước khi tạo giọng.'
+    );
   }
 
   db.prepare(`
@@ -744,7 +890,7 @@ export async function synthesizeVideoProjectSegments(
     const modelQueue = healthy.length > 0 ? [...healthy, ...cooling] : allModels;
 
     let chosenModel = null;
-    let updatedSegments = null;
+    let synthesizedById = null;
     const errors = [];
 
     for (const candidateModel of modelQueue) {
@@ -754,13 +900,11 @@ export async function synthesizeVideoProjectSegments(
         onlySegmentId ? row.locked_model_id || candidateModel.id : candidateModel.id
       );
       let okAll = true;
-      const targets = onlySegmentId
-        ? working.filter((s) => s.id === onlySegmentId)
-        : working;
+      const targets = (
+        onlySegmentId ? working.filter((s) => s.id === onlySegmentId) : working
+      ).filter((s) => String(s.spokenText || s.subtitleText || '').trim());
 
-      if (onlySegmentId && targets.length === 0) {
-        throw new Error('Không tìm thấy phân đoạn cần tạo lại giọng (có thể danh sách vừa thay đổi).');
-      }
+      const candidateResults = new Map();
 
       for (let tIdx = 0; tIdx < targets.length; tIdx++) {
         const seg = targets[tIdx];
@@ -828,6 +972,13 @@ export async function synthesizeVideoProjectSegments(
           seg.rawDurationSec = durationSec;
         }
 
+        candidateResults.set(seg.id, {
+          wavPath: seg.wavPath,
+          modelId: seg.modelId || candidateModel.id,
+          rawDurationSec: seg.rawDurationSec,
+          spokenText: spoken
+        });
+
         const pct = Math.min(88, Math.round(((tIdx + 1) / targets.length) * 82) + 5);
         db.prepare(`
           UPDATE video_projects
@@ -844,22 +995,40 @@ export async function synthesizeVideoProjectSegments(
 
       if (okAll) {
         chosenModel = candidateModel;
-        updatedSegments = working;
+        synthesizedById = candidateResults;
         break;
       }
     }
 
-    if (!chosenModel || !updatedSegments) {
+    if (!chosenModel || !synthesizedById) {
       throw new Error(
         `Không thể hoàn tất tạo giọng đồng nhất cho kịch bản. Chi tiết: ${errors.slice(0, 4).join(' | ')}`
       );
     }
 
-    const totalTimelineDur = getEditedTimelineDurationSec(
-      row.video_duration_sec,
-      config.freezeEffects
+    // Re-read the LATEST DB row before writing so any concurrently added/edited segments (#6...) are NEVER lost!
+    const latestRow = db.prepare('SELECT * FROM video_projects WHERE id = ?').get(projectId);
+    if (!latestRow) return;
+    let latestConfig = config;
+    let latestSegments = segments;
+    try {
+      latestConfig = { ...DEFAULT_EDITOR_CONFIG, ...JSON.parse(latestRow.editor_config_json || '{}') };
+    } catch {}
+    try {
+      latestSegments = JSON.parse(latestRow.segments_json || '[]');
+    } catch {}
+
+    const { segments: mergedSegs, endExpanded } = mergeSynthesizedSegments(
+      latestSegments,
+      synthesizedById
     );
-    const scheduled = computeTimelineSchedule(updatedSegments, config, totalTimelineDur);
+    const hydratedLatest = hydrateSegmentsFromCache(mergedSegs, latestConfig, chosenModel.id);
+
+    const totalTimelineDur = getEditedTimelineDurationSec(
+      latestRow.video_duration_sec,
+      latestConfig.freezeEffects
+    );
+    const scheduled = computeTimelineSchedule(hydratedLatest, latestConfig, totalTimelineDur);
 
     db.prepare(`
       UPDATE video_projects
@@ -875,22 +1044,58 @@ export async function synthesizeVideoProjectSegments(
       trimTrailingSilence: true
     });
 
+    const srtContent = exportSegmentsToSrt(scheduled);
     const srtPath = path.join(OUTPUTS_DIR, `vid_${projectId}.srt`);
-    await fs.promises.writeFile(srtPath, exportSegmentsToSrt(scheduled), 'utf8');
+    await fs.promises.writeFile(srtPath, srtContent, 'utf8');
+
+    // Final re-read right before SQLite commit in case another segment was added during assembleMasterVoiceTrack
+    const commitRow = db.prepare('SELECT * FROM video_projects WHERE id = ?').get(projectId);
+    if (!commitRow) {
+      scheduleFileCleanup([masterWavPath, masterMp3Path]);
+      return;
+    }
+    let commitSegments = scheduled;
+    let nextRawScript = commitRow.raw_script;
+    if (commitRow.segments_json !== latestRow.segments_json) {
+      try {
+        const freshSegs = JSON.parse(commitRow.segments_json || '[]');
+        const reMerged = mergeSynthesizedSegments(freshSegs, synthesizedById);
+        commitSegments = computeTimelineSchedule(
+          hydrateSegmentsFromCache(reMerged.segments, latestConfig, chosenModel.id),
+          latestConfig,
+          totalTimelineDur
+        );
+        if (reMerged.endExpanded) nextRawScript = exportSegmentsToSrt(commitSegments);
+      } catch {}
+    } else if (endExpanded) {
+      nextRawScript = srtContent;
+    }
 
     const prevFiles = [];
-    if (row.master_voice_wav && row.master_voice_wav !== masterWavPath) prevFiles.push(row.master_voice_wav);
-    if (row.master_voice_mp3 && row.master_voice_mp3 !== masterMp3Path) prevFiles.push(row.master_voice_mp3);
+    if (commitRow.master_voice_wav && commitRow.master_voice_wav !== masterWavPath) {
+      prevFiles.push(commitRow.master_voice_wav);
+    }
+    if (commitRow.master_voice_mp3 && commitRow.master_voice_mp3 !== masterMp3Path) {
+      prevFiles.push(commitRow.master_voice_mp3);
+    }
 
+    const moreQueued = typeof _hasQueuedFollowup === 'function' && _hasQueuedFollowup();
     db.prepare(`
       UPDATE video_projects
-      SET status = 'ready', progress = 100,
-          stage_message = 'Đã ghép xong giọng đọc khớp timeline! Sẵn sàng xem thử & xuất MP4.',
+      SET status = ?, progress = ?,
+          stage_message = ?,
+          raw_script = ?,
           segments_json = ?, locked_model_id = ?,
           master_voice_wav = ?, master_voice_mp3 = ?, output_srt = ?, updated_at = ?
       WHERE id = ?
     `).run(
-      JSON.stringify(scheduled),
+      moreQueued ? 'synthesizing' : 'ready',
+      moreQueued ? 95 : 100,
+      moreQueued
+        ? 'Đã xong phân đoạn, đang chuyển sang phân đoạn tiếp theo trong hàng đợi...'
+        : 'Đã ghép xong giọng đọc khớp timeline! Sẵn sàng xem thử & xuất MP4.',
+      nextRawScript,
+      JSON.stringify(commitSegments),
       chosenModel.id,
       masterWavPath,
       masterMp3Path,
@@ -1614,23 +1819,24 @@ export async function renderVideoProjectMp4(projectId) {
     const srtPath = path.join(OUTPUTS_DIR, `vid_${projectId}.srt`);
     await fs.promises.writeFile(srtPath, exportSegmentsToSrt(scheduled), 'utf8');
 
+    const latestRenderRow = db.prepare('SELECT master_voice_wav, master_voice_mp3 FROM video_projects WHERE id = ?').get(projectId);
     const prevVoiceFiles = [];
-    if (row.master_voice_wav && row.master_voice_wav !== masterWavPath) {
-      prevVoiceFiles.push(row.master_voice_wav);
+    if (latestRenderRow?.master_voice_wav && latestRenderRow.master_voice_wav !== masterWavPath) {
+      prevVoiceFiles.push(latestRenderRow.master_voice_wav);
     }
-    if (row.master_voice_mp3 && row.master_voice_mp3 !== masterMp3Path) {
-      prevVoiceFiles.push(row.master_voice_mp3);
+    if (latestRenderRow?.master_voice_mp3 && latestRenderRow.master_voice_mp3 !== masterMp3Path) {
+      prevVoiceFiles.push(latestRenderRow.master_voice_mp3);
     }
 
+    // Never overwrite segments_json on render completion so edits made mid-render are preserved
     db.prepare(`
       UPDATE video_projects
       SET status = 'completed', progress = 100,
           stage_message = 'Xuất video MP4 thành phẩm hoàn tất!',
-          segments_json = ?, master_voice_wav = ?, master_voice_mp3 = ?,
+          master_voice_wav = ?, master_voice_mp3 = ?,
           output_mp4 = ?, output_srt = ?, output_size_bytes = ?, updated_at = ?
       WHERE id = ?
     `).run(
-      JSON.stringify(scheduled),
       masterWavPath,
       masterMp3Path,
       outMp4Path,
@@ -1693,6 +1899,8 @@ export function formatVideoProjectRow(row) {
     } catch {}
   }
 
+  const qState = getSynthesisQueueState(row.id);
+
   return {
     id: row.id,
     workspaceId: row.workspace_id || '',
@@ -1702,6 +1910,8 @@ export function formatVideoProjectRow(row) {
     status: row.status,
     progress: row.progress,
     stageMessage: row.stage_message,
+    activeSynthSegId: qState.activeSynthSegId,
+    queuedSynthSegIds: qState.queuedSynthSegIds,
     hasSourceVideo: Boolean(row.source_video_path && fs.existsSync(row.source_video_path)),
     sourceVideoName: row.source_video_name,
     videoDurationSec: row.video_duration_sec,
@@ -1719,6 +1929,7 @@ export function formatVideoProjectRow(row) {
       endSec: s.endSec,
       subtitleText: s.subtitleText,
       spokenText: s.spokenText,
+      autoFitEnd: Boolean(s.autoFitEnd),
       hasAudio: Boolean(s.wavPath && fs.existsSync(s.wavPath)),
       modelId: s.modelId || '',
       rawDurationSec: s.rawDurationSec || 0,
