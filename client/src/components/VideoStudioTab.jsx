@@ -307,6 +307,7 @@ export default function VideoStudioTab({ bootstrap }) {
   const [exportingCapCut, setExportingCapCut] = useState(false);
 
   const [previewMode, setPreviewMode] = useState('sync'); // 'sync' | 'final'
+  const [previewSpeed, setPreviewSpeed] = useState(1); // preview-only playbackRate; never affects exported MP4
   const [previewZoom, setPreviewZoom] = useState(1); // 1 = fit viewport, up to 3.5x for easy sticker/detail editing
   const [isViewportFullscreen, setIsViewportFullscreen] = useState(false);
   const [isVideoPlaying, setIsVideoPlaying] = useState(false);
@@ -614,9 +615,23 @@ export default function VideoStudioTab({ bootstrap }) {
     }
   }, [previewMode, config.originalVolume, config.voiceVolume, project?.id]);
 
+  useEffect(() => {
+    const vid = videoRef.current;
+    const aud = masterAudioRef.current;
+    if (vid) {
+      vid.playbackRate = previewSpeed;
+      vid.preservesPitch = true;
+    }
+    if (aud) {
+      aud.playbackRate = previewSpeed;
+      aud.preservesPitch = true;
+    }
+  }, [previewSpeed, previewMode, project?.id, project?.hasMasterVoiceMp3]);
+
   function startTimelinePlayback() {
     const vid = videoRef.current;
     if (!vid) return;
+    vid.playbackRate = previewSpeed;
     setIsVideoPlaying(true);
 
     if (previewMode === 'final') {
@@ -639,6 +654,7 @@ export default function VideoStudioTab({ bootstrap }) {
     }
 
     if (project?.hasMasterVoiceMp3 && masterAudioRef.current) {
+      masterAudioRef.current.playbackRate = previewSpeed;
       if (Math.abs(masterAudioRef.current.currentTime - curT) > 0.18) {
         masterAudioRef.current.currentTime = curT;
       }
@@ -647,10 +663,12 @@ export default function VideoStudioTab({ bootstrap }) {
   }
 
   function handleVideoPlay() {
+    if (videoRef.current) videoRef.current.playbackRate = previewSpeed;
     setIsVideoPlaying(true);
     if (previewMode !== 'sync' || !project?.hasMasterVoiceMp3) return;
     const aud = masterAudioRef.current;
     if (aud) {
+      aud.playbackRate = previewSpeed;
       if (Math.abs(aud.currentTime - playheadRef.current) > 0.18) {
         aud.currentTime = playheadRef.current;
       }
@@ -1517,7 +1535,7 @@ export default function VideoStudioTab({ bootstrap }) {
     const totalTimelineDur = (project?.videoDurationSec || 0) + totalFreezeSec;
 
     const tick = (now) => {
-      const dt = Math.min(0.1, Math.max(0, (now - lastPerf) / 1000));
+      const dt = Math.min(0.1, Math.max(0, (now - lastPerf) / 1000)) * previewSpeed;
       lastPerf = now;
 
       const vid = videoRef.current;
@@ -1578,7 +1596,7 @@ export default function VideoStudioTab({ bootstrap }) {
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [isVideoPlaying, previewMode, normalizedFreezes, zoomEffects.length, project?.videoDurationSec, totalFreezeSec]);
+  }, [isVideoPlaying, previewMode, previewSpeed, normalizedFreezes, zoomEffects.length, project?.videoDurationSec, totalFreezeSec]);
 
   const liveZoom = useMemo(() => {
     if (previewMode !== 'sync' || zoomEffects.length === 0) return { scale: 1, fx: 50, fy: 50 };
@@ -2578,6 +2596,23 @@ export default function VideoStudioTab({ bootstrap }) {
                         <span className="text-sky-400 ml-1">(+{totalFreezeSec.toFixed(1)}s)</span>
                       )}
                     </span>
+
+                    <select
+                      value={String(previewSpeed)}
+                      onChange={(e) => setPreviewSpeed(Number(e.target.value) || 1)}
+                      title="Tốc độ xem thử video gốc (chỉ để tua nhanh/chậm cho dễ xem, không ảnh hưởng video xuất ra)"
+                      className={`shrink-0 rounded-md border px-1.5 py-1 text-[11px] font-mono font-semibold cursor-pointer focus:outline-none transition ${
+                        previewSpeed !== 1
+                          ? 'bg-amber-500/20 border-amber-400/60 text-amber-200'
+                          : 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700'
+                      }`}
+                    >
+                      {[0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3].map((spd) => (
+                        <option key={spd} value={String(spd)} className="bg-slate-900 text-white">
+                          {spd}x
+                        </option>
+                      ))}
+                    </select>
 
                     {!isViewportFullscreen && (
                       <div className="flex items-center gap-1 shrink-0 text-[11px]">
