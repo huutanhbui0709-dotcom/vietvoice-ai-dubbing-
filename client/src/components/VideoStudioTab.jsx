@@ -39,7 +39,8 @@ import {
   Users,
   Volume2,
   Wand2,
-  ZoomIn
+  ZoomIn,
+  ZoomOut
 } from 'lucide-react';
 import { CLIENT_TAB_ID, api, getStoredMemberName, getWorkspaceId, withAuthCode } from '../api';
 import {
@@ -306,6 +307,7 @@ export default function VideoStudioTab({ bootstrap }) {
   const [exportingCapCut, setExportingCapCut] = useState(false);
 
   const [previewMode, setPreviewMode] = useState('sync'); // 'sync' | 'final'
+  const [previewZoom, setPreviewZoom] = useState(1); // 1 = fit viewport, up to 3.5x for easy sticker/detail editing
   const [isViewportFullscreen, setIsViewportFullscreen] = useState(false);
   const [isVideoPlaying, setIsVideoPlaying] = useState(false);
   const [playheadSec, setPlayheadSec] = useState(0);
@@ -382,6 +384,7 @@ export default function VideoStudioTab({ bootstrap }) {
   const lastUndoTagRef = useRef({ key: '', time: 0 });
 
   const viewportRef = useRef(null);
+  const stageScrollRef = useRef(null);
   const videoRef = useRef(null);
   const playheadRef = useRef(0);
   const masterAudioRef = useRef(null);
@@ -1649,10 +1652,30 @@ export default function VideoStudioTab({ bootstrap }) {
   useEffect(() => {
     const onFsChange = () => {
       setIsViewportFullscreen(document.fullscreenElement === viewportRef.current);
+      setPreviewZoom(1);
     };
     document.addEventListener('fullscreenchange', onFsChange);
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
+
+  // Reset preview canvas zoom when switching projects
+  useEffect(() => {
+    setPreviewZoom(1);
+  }, [project?.id]);
+
+  // Ctrl + Mouse Wheel over video stage smoothly zooms the preview canvas (without affecting export)
+  useEffect(() => {
+    const el = stageScrollRef.current;
+    if (!el) return;
+    const onWheel = (e) => {
+      if (!e.ctrlKey) return;
+      e.preventDefault();
+      const delta = e.deltaY < 0 ? 0.25 : -0.25;
+      setPreviewZoom((z) => Math.max(1, Math.min(3.5, Math.round((z + delta) * 100) / 100)));
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [project?.id, forceUploadStep]);
 
   function toggleViewportFullscreen() {
     if (document.fullscreenElement === viewportRef.current) {
@@ -2185,7 +2208,7 @@ export default function VideoStudioTab({ bootstrap }) {
             {/* CENTER: Always-Visible Aspect-Locked Video Preview Stage */}
             <div className="w-full xl:flex-1 min-w-0 order-1 xl:order-2 xl:h-full flex flex-col">
               <div className="bg-slate-900 border border-slate-800 rounded-2xl p-2.5 flex-1 min-h-0 flex flex-col gap-2">
-                {/* Compact Title & Mode Switcher */}
+                {/* Compact Title, Preview Zoom & Mode Switcher */}
                 <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
                   <div className="flex items-center gap-2 min-w-0">
                     <input
@@ -2196,37 +2219,132 @@ export default function VideoStudioTab({ bootstrap }) {
                         setProject((p) => ({ ...p, title: val }));
                         scheduleSaveProject({ title: val });
                       }}
-                      className="bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1 text-xs font-semibold text-white focus:outline-none focus:border-indigo-500 w-48 sm:w-60"
+                      className="bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1 text-xs font-semibold text-white focus:outline-none focus:border-indigo-500 w-40 sm:w-52"
                     />
                     <span className="hidden sm:inline text-[11px] font-mono text-slate-500">
                       {project.videoWidth}×{project.videoHeight}
                     </span>
                   </div>
 
-                  <div className="flex items-center gap-1 bg-slate-950 p-0.5 rounded-lg border border-slate-800 text-[11px]">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {/* Preview Canvas Zoom (does not affect exported video) */}
+                    <div
+                      className="flex items-center gap-0.5 bg-slate-950 p-0.5 rounded-lg border border-slate-800 text-[11px]"
+                      title="Phóng to khung xem để dễ căn chỉnh Sticker/chi tiết (không ảnh hưởng video xuất ra). Mẹo: Giữ Ctrl + Cuộn chuột trên video."
+                    >
+                      <button
+                        type="button"
+                        disabled={previewZoom <= 1}
+                        onClick={() =>
+                          setPreviewZoom((z) =>
+                            Math.max(1, Math.round((z - 0.25) * 100) / 100)
+                          )
+                        }
+                        className="p-1 rounded hover:bg-slate-800 text-slate-300 disabled:opacity-35 transition"
+                        title="Thu nhỏ khung xem"
+                      >
+                        <ZoomOut className="w-3.5 h-3.5" />
+                      </button>
+                      <select
+                        value={[1, 1.5, 2, 2.5, 3].includes(previewZoom) ? String(previewZoom) : 'custom'}
+                        onChange={(e) => {
+                          const val = Number(e.target.value);
+                          if (Number.isFinite(val) && val >= 1) setPreviewZoom(val);
+                        }}
+                        className="bg-transparent text-[11px] font-mono text-indigo-300 px-1 py-0.5 focus:outline-none cursor-pointer"
+                        title="Chọn mức phóng to khung xem"
+                      >
+                        {![1, 1.5, 2, 2.5, 3].includes(previewZoom) && (
+                          <option value="custom" className="bg-slate-900 text-white">
+                            {Math.round(previewZoom * 100)}%
+                          </option>
+                        )}
+                        <option value="1" className="bg-slate-900 text-white">
+                          Vừa khung
+                        </option>
+                        <option value="1.5" className="bg-slate-900 text-white">
+                          150%
+                        </option>
+                        <option value="2" className="bg-slate-900 text-white">
+                          200%
+                        </option>
+                        <option value="2.5" className="bg-slate-900 text-white">
+                          250%
+                        </option>
+                        <option value="3" className="bg-slate-900 text-white">
+                          300%
+                        </option>
+                      </select>
+                      <button
+                        type="button"
+                        disabled={previewZoom >= 3.5}
+                        onClick={() =>
+                          setPreviewZoom((z) =>
+                            Math.min(3.5, Math.round((z + 0.25) * 100) / 100)
+                          )
+                        }
+                        className="p-1 rounded hover:bg-slate-800 text-slate-300 disabled:opacity-35 transition"
+                        title="Phóng to khung xem (+25%)"
+                      >
+                        <ZoomIn className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+
+                    {/* 1-Click Focus Expand (temporarily hides Bottom Dock so portrait videos grow 2x taller) */}
                     <button
                       type="button"
-                      onClick={() => setPreviewMode('sync')}
-                      className={`px-2.5 py-1 rounded-md font-medium transition ${
-                        previewMode === 'sync'
-                          ? 'bg-indigo-600 text-white'
-                          : 'text-slate-400 hover:text-white'
+                      onClick={() =>
+                        setLayout((prev) => ({ ...prev, showTools: !prev.showTools }))
+                      }
+                      title={
+                        layout.showTools
+                          ? 'Ẩn tạm Timeline dưới để phóng rộng video tối đa khi căn chỉnh'
+                          : 'Hiện lại thanh Timeline & Công cụ bên dưới'
+                      }
+                      className={`hidden xl:inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-medium transition ${
+                        !layout.showTools
+                          ? 'bg-indigo-600/25 border-indigo-500/50 text-indigo-200'
+                          : 'bg-slate-950 hover:bg-slate-800 border-slate-800 text-slate-300'
                       }`}
                     >
-                      Bản Dựng Timeline
+                      {layout.showTools ? (
+                        <>
+                          <Maximize2 className="w-3 h-3" />
+                          Mở rộng
+                        </>
+                      ) : (
+                        <>
+                          <Minimize2 className="w-3 h-3" />
+                          Hiện Timeline
+                        </>
+                      )}
                     </button>
-                    <button
-                      type="button"
-                      disabled={!project.hasOutputMp4}
-                      onClick={() => setPreviewMode('final')}
-                      className={`px-2.5 py-1 rounded-md font-medium transition disabled:opacity-40 ${
-                        previewMode === 'final'
-                          ? 'bg-emerald-600 text-white'
-                          : 'text-slate-400 hover:text-white'
-                      }`}
-                    >
-                      Video Thành Phẩm (.MP4)
-                    </button>
+
+                    <div className="flex items-center gap-1 bg-slate-950 p-0.5 rounded-lg border border-slate-800 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => setPreviewMode('sync')}
+                        className={`px-2.5 py-1 rounded-md font-medium transition ${
+                          previewMode === 'sync'
+                            ? 'bg-indigo-600 text-white'
+                            : 'text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        Bản Dựng Timeline
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!project.hasOutputMp4}
+                        onClick={() => setPreviewMode('final')}
+                        className={`px-2.5 py-1 rounded-md font-medium transition disabled:opacity-40 ${
+                          previewMode === 'final'
+                            ? 'bg-emerald-600 text-white'
+                            : 'text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        Thành Phẩm (.MP4)
+                      </button>
+                    </div>
                   </div>
                 </div>
 
@@ -2239,9 +2357,24 @@ export default function VideoStudioTab({ bootstrap }) {
                       : 'rounded-xl border border-slate-800 xl:flex-1 xl:min-h-0'
                   }`}
                 >
+                  {previewZoom > 1.001 && !isViewportFullscreen && (
+                    <button
+                      type="button"
+                      onClick={() => setPreviewZoom(1)}
+                      title="Bấm để quay về chế độ Vừa khung (100%)"
+                      className="absolute top-2 right-3 z-30 inline-flex items-center gap-1.5 bg-slate-950/90 hover:bg-indigo-600 border border-indigo-400/60 text-indigo-200 hover:text-white text-[10px] font-semibold px-2.5 py-1 rounded-full shadow-lg transition"
+                    >
+                      <ZoomIn className="w-3 h-3" />
+                      Đang phóng {Math.round(previewZoom * 100)}% • Vừa khung
+                    </button>
+                  )}
+
                   <div
+                    ref={stageScrollRef}
                     style={{ containerType: 'size' }}
-                    className={`relative flex items-center justify-center bg-black overflow-hidden w-full ${
+                    className={`relative flex bg-black w-full ${
+                      previewZoom > 1.001 ? 'overflow-auto' : 'overflow-hidden'
+                    } ${
                       isViewportFullscreen
                         ? 'flex-1 min-h-0'
                         : 'h-[280px] sm:h-[380px] lg:h-[440px] xl:h-auto xl:flex-1 xl:min-h-0'
@@ -2249,11 +2382,17 @@ export default function VideoStudioTab({ bootstrap }) {
                   >
                   <div
                     style={{
-                      width: `min(100cqw, calc(100cqh * ${videoAspectRatio.toFixed(6)}))`,
-                      height: `min(100cqh, calc(100cqw / ${videoAspectRatio.toFixed(6)}))`,
+                      width:
+                        previewZoom > 1.001
+                          ? `calc(min(100cqw, calc(100cqh * ${videoAspectRatio.toFixed(6)})) * ${previewZoom.toFixed(3)})`
+                          : `min(100cqw, calc(100cqh * ${videoAspectRatio.toFixed(6)}))`,
+                      height:
+                        previewZoom > 1.001
+                          ? `calc(min(100cqh, calc(100cqw / ${videoAspectRatio.toFixed(6)})) * ${previewZoom.toFixed(3)})`
+                          : `min(100cqh, calc(100cqw / ${videoAspectRatio.toFixed(6)}))`,
                       containerType: 'inline-size'
                     }}
-                    className="relative"
+                    className="relative m-auto shrink-0"
                   >
                     <div className="relative w-full h-full overflow-hidden">
                       <div
