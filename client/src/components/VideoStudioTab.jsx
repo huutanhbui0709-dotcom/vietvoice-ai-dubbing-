@@ -400,6 +400,7 @@ export default function VideoStudioTab({ bootstrap }) {
   const timelineScrollRef = useRef(null);
   const timelineGridRef = useRef(null);
   const suppressTimelineClickRef = useRef(false);
+  const rawScriptFocusedRef = useRef(false);
   const sseRef = useRef(null);
   const saveTimerRef = useRef(null);
   const saveSeqRef = useRef(0);
@@ -496,7 +497,7 @@ export default function VideoStudioTab({ bootstrap }) {
               (updated.updatedAt !== prev.updatedAt ||
                 updated.status === 'ready' ||
                 updated.status === 'completed') &&
-              (updated.hasMasterVoice || updated.hasOutputMp4 || updated.bgmName !== prev.bgmName)
+              (updated.hasMasterVoiceMp3 || updated.hasOutputMp4 || updated.bgmName !== prev.bgmName)
             ) {
               mediaVersionRef.current = Date.now();
             }
@@ -505,6 +506,7 @@ export default function VideoStudioTab({ bootstrap }) {
 
           if (
             typeof updated.rawScript === 'string' &&
+            !rawScriptFocusedRef.current &&
             !('rawScript' in (pendingPatchRef.current || {}))
           ) {
             setRawScript(updated.rawScript);
@@ -810,6 +812,9 @@ export default function VideoStudioTab({ bootstrap }) {
   function selectAndFocusSegment(seg, { seek = true, scrollList = true, scrollTimeline = false } = {}) {
     if (!seg) return;
     setSelectedSegId(seg.id);
+    if (seek && previewMode === 'final') {
+      setPreviewMode('sync');
+    }
     const targetTime = seg.hasAudio ? seg.effectiveStartSec : seg.startSec;
     if (seek) seekToSec(targetTime);
     if (scrollList) {
@@ -1018,6 +1023,7 @@ export default function VideoStudioTab({ bootstrap }) {
         if (
           payload.segments &&
           !('rawScript' in payload) &&
+          !rawScriptFocusedRef.current &&
           typeof res?.project?.rawScript === 'string'
         ) {
           setRawScript(res.project.rawScript);
@@ -1264,19 +1270,66 @@ export default function VideoStudioTab({ bootstrap }) {
   function updateSegmentField(segId, patch) {
     if (!project) return;
     const seg = project.segments.find((s) => s.id === segId);
-    recordUndoSnapshot(`Sửa đoạn #${seg?.index || ''}`, `seg:${segId}`);
-    const nextSegments = project.segments.map((s) =>
-      s.id === segId ? { ...s, ...patch } : s
+    if (!seg) return;
+    recordUndoSnapshot(`Sửa đoạn #${seg.index || ''}`, `seg:${segId}`);
+
+    const nextPatch = { ...patch };
+    if (nextPatch.startSec !== undefined || nextPatch.endSec !== undefined) {
+      const nextStart = Math.max(
+        0,
+        Number((nextPatch.startSec !== undefined ? nextPatch.startSec : seg.startSec) || 0)
+      );
+      let nextEnd = Number(
+        (nextPatch.endSec !== undefined ? nextPatch.endSec : seg.endSec) || nextStart + 1
+      );
+      if (nextPatch.startSec !== undefined && nextPatch.endSec === undefined && nextEnd <= nextStart + 0.3) {
+        const keepDur = Math.max(
+          0.3,
+          Number(seg.fittedDurationSec || seg.rawDurationSec || seg.endSec - seg.startSec || 2)
+        );
+        nextEnd = Number((nextStart + keepDur).toFixed(2));
+      } else if (nextEnd < nextStart + 0.3) {
+        nextEnd = Number((nextStart + 0.3).toFixed(2));
+      }
+      const nextSlot = Number(Math.max(0.3, nextEnd - nextStart).toFixed(2));
+      nextPatch.startSec = Number(nextStart.toFixed(2));
+      nextPatch.endSec = Number(nextEnd.toFixed(2));
+      nextPatch.slotDurationSec = nextSlot;
+      nextPatch.effectiveStartSec = nextPatch.startSec;
+      if (seg.hasAudio && seg.rawDurationSec > 0) {
+        const maxSpd = Number(project.editorConfig?.maxAutoSpeed || 1.45);
+        const needSpd =
+          seg.rawDurationSec > nextSlot + 0.04
+            ? Math.min(maxSpd, seg.rawDurationSec / nextSlot)
+            : 1;
+        const fitted = Number((seg.rawDurationSec / needSpd).toFixed(3));
+        nextPatch.fittedDurationSec = fitted;
+        nextPatch.appliedExtraSpeed = Number(needSpd.toFixed(2));
+        nextPatch.effectiveEndSec = Number((nextPatch.startSec + fitted).toFixed(3));
+      } else {
+        nextPatch.effectiveEndSec = nextPatch.endSec;
+      }
+    }
+
+    let nextSegments = project.segments.map((s) =>
+      s.id === segId ? { ...s, ...nextPatch } : s
     );
+    if (nextPatch.startSec !== undefined) {
+      nextSegments = [...nextSegments]
+        .sort((a, b) => Number(a.startSec || 0) - Number(b.startSec || 0))
+        .map((s, idx) => ({ ...s, index: idx + 1 }));
+    }
     setProject((prev) => ({ ...prev, segments: nextSegments }));
+    if (previewMode === 'final') setPreviewMode('sync');
     scheduleSaveProject({ segments: nextSegments });
   }
 
   function handleAddSegmentAtPlayhead() {
     if (!project) return;
     recordUndoSnapshot('Thêm phân đoạn mới');
+    const maxDur = (project.videoDurationSec || 0) + totalFreezeSec;
     const start = Number(playheadSec.toFixed(2));
-    const end = Number(Math.min(project.videoDurationSec || start + 4, start + 4).toFixed(2));
+    const end = Number(Math.min(maxDur > start + 1 ? maxDur : start + 4, start + 4).toFixed(2));
     const newSeg = {
       id: safeUuid(),
       startSec: start,
@@ -1284,9 +1337,12 @@ export default function VideoStudioTab({ bootstrap }) {
       subtitleText: 'Nhập lời bình cho phân đoạn mới...',
       spokenText: 'Nhập lời bình cho phân đoạn mới...'
     };
-    const nextSegments = [...project.segments, newSeg].sort((a, b) => a.startSec - b.startSec);
+    const nextSegments = [...project.segments, newSeg]
+      .sort((a, b) => Number(a.startSec || 0) - Number(b.startSec || 0))
+      .map((s, idx) => ({ ...s, index: idx + 1 }));
     setProject((prev) => ({ ...prev, segments: nextSegments }));
     setSelectedSegId(newSeg.id);
+    if (previewMode === 'final') setPreviewMode('sync');
     scheduleSaveProject({ segments: nextSegments });
   }
 
@@ -1294,8 +1350,11 @@ export default function VideoStudioTab({ bootstrap }) {
     if (!project) return;
     const seg = project.segments.find((s) => s.id === segId);
     recordUndoSnapshot(`Xóa đoạn #${seg?.index || ''}`);
-    const nextSegments = project.segments.filter((s) => s.id !== segId);
+    const nextSegments = project.segments
+      .filter((s) => s.id !== segId)
+      .map((s, idx) => ({ ...s, index: idx + 1 }));
     setProject((prev) => ({ ...prev, segments: nextSegments }));
+    if (previewMode === 'final') setPreviewMode('sync');
     scheduleSaveProject({ segments: nextSegments });
   }
 
@@ -1304,12 +1363,13 @@ export default function VideoStudioTab({ bootstrap }) {
     const tpl = STICKER_CATALOG.find((t) => t.type === type) || STICKER_CATALOG[0];
     recordUndoSnapshot(`Thêm ${tpl.label}`);
 
+    const maxDur = (project.videoDurationSec || 0) + totalFreezeSec;
     const defaultStart = activeSegmentAtPlayhead
       ? Number((activeSegmentAtPlayhead.effectiveStartSec ?? activeSegmentAtPlayhead.startSec).toFixed(2))
       : Number(playheadSec.toFixed(2));
     const defaultEnd = activeSegmentAtPlayhead
       ? Number((activeSegmentAtPlayhead.effectiveEndSec ?? activeSegmentAtPlayhead.endSec).toFixed(2))
-      : Number(Math.min(project.videoDurationSec || defaultStart + 3.5, defaultStart + 3.5).toFixed(2));
+      : Number(Math.min(maxDur > defaultStart + 0.5 ? maxDur : defaultStart + 3.5, defaultStart + 3.5).toFixed(2));
 
     const newStk = createStickerFromTemplate(tpl, {
       startSec: defaultStart,
@@ -1332,6 +1392,7 @@ export default function VideoStudioTab({ bootstrap }) {
       s.id === stickerId ? { ...s, ...patch } : s
     );
     setProject((prev) => ({ ...prev, stickers: nextStickers }));
+    if (previewMode === 'final') setPreviewMode('sync');
     scheduleSaveProject({ stickers: nextStickers });
   }
 
@@ -1403,9 +1464,11 @@ export default function VideoStudioTab({ bootstrap }) {
 
       if (kind === 'segment') {
         setSelectedSegId(item.id);
+        if (previewMode === 'final') setPreviewMode('sync');
         updateSegmentField(item.id, { startSec: latestStart, endSec: latestEnd });
       } else if (kind === 'sticker') {
         setSelectedStickerId(item.id);
+        if (previewMode === 'final') setPreviewMode('sync');
         handleUpdateSticker(item.id, { startSec: latestStart, endSec: latestEnd });
       }
     };
@@ -2893,6 +2956,12 @@ export default function VideoStudioTab({ bootstrap }) {
                       <textarea
                         rows={6}
                         value={rawScript}
+                        onFocus={() => {
+                          rawScriptFocusedRef.current = true;
+                        }}
+                        onBlur={() => {
+                          rawScriptFocusedRef.current = false;
+                        }}
                         onChange={(e) => setRawScript(e.target.value)}
                         placeholder={SAMPLE_SRT_PLACEHOLDER}
                         className="w-full bg-slate-950 border border-slate-800 rounded-xl p-2.5 text-xs font-mono leading-relaxed text-slate-200 placeholder-slate-600 focus:outline-none focus:border-indigo-500"
@@ -3020,11 +3089,16 @@ export default function VideoStudioTab({ bootstrap }) {
                                   type="text"
                                   defaultValue={fmtTime(seg.startSec)}
                                   key={`st-${seg.id}-${seg.startSec}`}
-                                  onBlur={(e) =>
-                                    updateSegmentField(seg.id, {
-                                      startSec: parseFlexibleTimeInput(e.target.value, seg.startSec)
-                                    })
-                                  }
+                                  onClick={(e) => e.stopPropagation()}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') e.currentTarget.blur();
+                                  }}
+                                  onBlur={(e) => {
+                                    const parsed = parseFlexibleTimeInput(e.target.value, seg.startSec);
+                                    if (Math.abs(parsed - Number(seg.startSec || 0)) >= 0.01) {
+                                      updateSegmentField(seg.id, { startSec: parsed });
+                                    }
+                                  }}
                                   className="w-14 bg-slate-900 border border-slate-800 rounded px-1 py-0.5 text-[11px] font-mono text-white text-center"
                                 />
                                 <span className="text-slate-500">→</span>
@@ -3032,19 +3106,39 @@ export default function VideoStudioTab({ bootstrap }) {
                                   type="text"
                                   defaultValue={fmtTime(seg.endSec)}
                                   key={`en-${seg.id}-${seg.endSec}`}
-                                  onBlur={(e) =>
-                                    updateSegmentField(seg.id, {
-                                      endSec: parseFlexibleTimeInput(e.target.value, seg.endSec)
-                                    })
-                                  }
+                                  onClick={(e) => e.stopPropagation()}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') e.currentTarget.blur();
+                                  }}
+                                  onBlur={(e) => {
+                                    const parsed = parseFlexibleTimeInput(e.target.value, seg.endSec);
+                                    if (Math.abs(parsed - Number(seg.endSec || 0)) >= 0.01) {
+                                      updateSegmentField(seg.id, { endSec: parsed });
+                                    }
+                                  }}
                                   className="w-14 bg-slate-900 border border-slate-800 rounded px-1 py-0.5 text-[11px] font-mono text-white text-center"
                                 />
                               </div>
 
                               <div className="flex items-center gap-1">
                                 {seg.hasAudio && (
-                                  <span
-                                    className={`text-[10px] font-mono px-1.5 py-0.5 rounded ${
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      const voiceDur = Math.max(
+                                        0.3,
+                                        Number(seg.fittedDurationSec || seg.rawDurationSec || 0)
+                                      );
+                                      const tightEnd = Number(
+                                        (Number(seg.startSec || 0) + voiceDur).toFixed(2)
+                                      );
+                                      if (Math.abs(tightEnd - Number(seg.endSec || 0)) >= 0.05) {
+                                        updateSegmentField(seg.id, { endSec: tightEnd });
+                                      }
+                                    }}
+                                    title={`Độ dài giọng đọc: ${seg.fittedDurationSec.toFixed(1)}s / Khung giờ: ${seg.slotDurationSec.toFixed(1)}s. Bấm để khớp giờ kết thúc gọn thành ${fmtTime(Number(seg.startSec || 0) + Number(seg.fittedDurationSec || seg.rawDurationSec || 0))}`}
+                                    className={`text-[10px] font-mono px-1.5 py-0.5 rounded transition hover:brightness-125 ${
                                       seg.fitStatus === 'overflow'
                                         ? 'bg-rose-500/15 text-rose-300'
                                         : seg.fitStatus === 'sped_up'
@@ -3054,7 +3148,7 @@ export default function VideoStudioTab({ bootstrap }) {
                                   >
                                     {seg.fittedDurationSec.toFixed(1)}s/{seg.slotDurationSec.toFixed(1)}s
                                     {seg.appliedExtraSpeed > 1.02 ? ` (${seg.appliedExtraSpeed}x)` : ''}
-                                  </span>
+                                  </button>
                                 )}
 
                                 {seg.hasAudio && (
@@ -3574,25 +3668,37 @@ export default function VideoStudioTab({ bootstrap }) {
                                 const sStart = isDragging
                                   ? timelineDrag.startSec
                                   : seg.hasAudio
-                                    ? seg.effectiveStartSec
-                                    : seg.startSec;
+                                    ? Math.min(Number(seg.startSec || 0), Number(seg.effectiveStartSec ?? seg.startSec))
+                                    : Number(seg.startSec || 0);
                                 const sEnd = isDragging
                                   ? timelineDrag.endSec
                                   : seg.hasAudio
-                                    ? seg.effectiveEndSec
-                                    : seg.endSec;
+                                    ? Math.max(Number(seg.endSec || 0), Number(seg.effectiveEndSec ?? seg.endSec))
+                                    : Number(seg.endSec || 0);
+                                const barSpan = Math.max(0.2, sEnd - sStart);
+                                const voiceEnd = seg.hasAudio ? Number(seg.effectiveEndSec ?? sEnd) : sEnd;
+                                const voiceFillPct =
+                                  seg.hasAudio && !isDragging
+                                    ? Math.max(8, Math.min(100, ((voiceEnd - sStart) / barSpan) * 100))
+                                    : 100;
                                 const leftPct = Math.max(0, Math.min(99.5, (sStart / dur) * 100));
-                                const widthPct = Math.max(0.6, ((sEnd - sStart) / dur) * 100);
+                                const widthPct = Math.max(0.6, (barSpan / dur) * 100);
                                 const isSel = selectedSegId === seg.id;
 
-                                const colorCls =
+                                const shellCls =
                                   seg.fitStatus === 'overflow'
-                                    ? 'bg-rose-900/85 border-rose-400/85 text-rose-50'
+                                    ? 'bg-rose-950/60 border-rose-400/85 text-rose-50'
                                     : seg.fitStatus === 'sped_up'
-                                      ? 'bg-amber-900/85 border-amber-400/80 text-amber-50'
+                                      ? 'bg-amber-950/60 border-amber-400/80 text-amber-50'
                                       : seg.hasAudio
-                                        ? 'bg-emerald-900/85 border-emerald-400/80 text-emerald-50'
+                                        ? 'bg-emerald-950/55 border-emerald-400/80 text-emerald-50'
                                         : 'bg-indigo-950/70 border-indigo-400/45 text-indigo-100';
+                                const fillCls =
+                                  seg.fitStatus === 'overflow'
+                                    ? 'bg-rose-800/75'
+                                    : seg.fitStatus === 'sped_up'
+                                      ? 'bg-amber-800/75'
+                                      : 'bg-emerald-800/75';
 
                                 return (
                                   <div
@@ -3615,16 +3721,22 @@ export default function VideoStudioTab({ bootstrap }) {
                                         scrollTimeline: false
                                       });
                                     }}
-                                    title={`#${seg.index} (${fmtTime(sStart)} → ${fmtTime(sEnd)})${seg.hasAudio ? '' : ' [Chưa có giọng đọc]'} — Kéo thân để dời giờ, kéo mép trái/phải để đổi độ dài`}
+                                    title={`#${seg.index} Khung: ${fmtTime(sStart)} → ${fmtTime(sEnd)}${seg.hasAudio ? ` (Giọng đọc thực tế: ${fmtTime(seg.effectiveStartSec)} → ${fmtTime(seg.effectiveEndSec)})` : ' [Chưa có giọng đọc]'} — Kéo thân để dời giờ, kéo 2 mép để đổi khung giờ`}
                                     style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
                                     className={`group absolute top-[5px] bottom-[5px] rounded-md border ${
                                       seg.hasAudio ? '' : 'border-dashed opacity-75'
                                     } px-2 flex items-center overflow-hidden text-[10px] font-semibold cursor-grab active:cursor-grabbing ${
                                       isDragging ? 'transition-none z-20 ring-2 ring-indigo-300 shadow-lg' : 'transition'
-                                    } ${colorCls} ${
+                                    } ${shellCls} ${
                                       isSel && !isDragging ? 'ring-2 ring-white shadow-md z-10' : 'hover:brightness-110'
                                     }`}
                                   >
+                                    {seg.hasAudio && (
+                                      <div
+                                        style={{ width: `${voiceFillPct}%` }}
+                                        className={`absolute inset-y-0 left-0 pointer-events-none ${fillCls}`}
+                                      />
+                                    )}
                                     <div
                                       onPointerDown={(e) =>
                                         startTimelineItemDrag(e, {
@@ -3637,11 +3749,11 @@ export default function VideoStudioTab({ bootstrap }) {
                                       }
                                       onClick={(e) => e.stopPropagation()}
                                       title="Kéo mép trái để chỉnh giờ bắt đầu"
-                                      className="absolute left-0 top-0 bottom-0 w-2 cursor-ew-resize flex items-center justify-center hover:bg-white/25"
+                                      className="absolute left-0 top-0 bottom-0 w-2 cursor-ew-resize flex items-center justify-center hover:bg-white/25 z-10"
                                     >
                                       <span className="w-0.5 h-3.5 rounded-full bg-white/0 group-hover:bg-white/80 transition" />
                                     </div>
-                                    <span className="truncate pointer-events-none">
+                                    <span className="relative z-[1] truncate pointer-events-none">
                                       #{seg.index} {seg.subtitleText}
                                     </span>
                                     <div
@@ -3656,7 +3768,7 @@ export default function VideoStudioTab({ bootstrap }) {
                                       }
                                       onClick={(e) => e.stopPropagation()}
                                       title="Kéo mép phải để chỉnh giờ kết thúc"
-                                      className="absolute right-0 top-0 bottom-0 w-2 cursor-ew-resize flex items-center justify-center hover:bg-white/25"
+                                      className="absolute right-0 top-0 bottom-0 w-2 cursor-ew-resize flex items-center justify-center hover:bg-white/25 z-10"
                                     >
                                       <span className="w-0.5 h-3.5 rounded-full bg-white/0 group-hover:bg-white/80 transition" />
                                     </div>

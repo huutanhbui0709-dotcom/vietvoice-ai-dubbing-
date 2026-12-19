@@ -1593,7 +1593,11 @@ export function formatVideoProjectRow(row) {
   } catch {}
 
   const hydratedSegments = hydrateSegmentsFromCache(segments, editorConfig, row.locked_model_id);
-  const scheduled = computeTimelineSchedule(hydratedSegments, editorConfig, row.video_duration_sec);
+  const totalTimelineDur = getEditedTimelineDurationSec(
+    row.video_duration_sec,
+    editorConfig.freezeEffects
+  );
+  const scheduled = computeTimelineSchedule(hydratedSegments, editorConfig, totalTimelineDur);
 
   const hasMasterVoiceMp3 = Boolean(row.master_voice_mp3 && fs.existsSync(row.master_voice_mp3));
   const hasOutputMp4 = Boolean(row.output_mp4 && fs.existsSync(row.output_mp4));
