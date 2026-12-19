@@ -390,16 +390,64 @@ function seedDefaults() {
   }
 
   // Repair any existing video_projects titles/filenames affected by Multer latin1 decoding
-  const vRows = db.prepare('SELECT id, title, source_video_name, bgm_name FROM video_projects').all();
+  // and auto-relink absolute paths when data/ is copied from another server machine/folder.
+  const relink = (filePath, targetDir) => {
+    if (!filePath || typeof filePath !== 'string') return filePath || '';
+    if (fs.existsSync(filePath)) return filePath;
+    const base = filePath.split(/[\\/]/).pop();
+    if (!base) return filePath;
+    const candidate = path.join(targetDir, base);
+    return fs.existsSync(candidate) ? candidate : filePath;
+  };
+
+  const vRows = db
+    .prepare(
+      `SELECT id, title, source_video_name, bgm_name,
+              source_video_path, bgm_path,
+              master_voice_wav, master_voice_mp3, output_mp4, output_srt
+       FROM video_projects`
+    )
+    .all();
   const fixStmt = db.prepare(
-    'UPDATE video_projects SET title = ?, source_video_name = ?, bgm_name = ? WHERE id = ?'
+    `UPDATE video_projects
+     SET title = ?, source_video_name = ?, bgm_name = ?,
+         source_video_path = ?, bgm_path = ?,
+         master_voice_wav = ?, master_voice_mp3 = ?, output_mp4 = ?, output_srt = ?
+     WHERE id = ?`
   );
   for (const r of vRows) {
     const fixedTitle = decodeMulterFilename(r.title);
     const fixedSrc = decodeMulterFilename(r.source_video_name);
     const fixedBgm = decodeMulterFilename(r.bgm_name);
-    if (fixedTitle !== r.title || fixedSrc !== r.source_video_name || fixedBgm !== r.bgm_name) {
-      fixStmt.run(fixedTitle, fixedSrc, fixedBgm, r.id);
+    const fixedSrcPath = relink(r.source_video_path, UPLOADS_DIR);
+    const fixedBgmPath = relink(r.bgm_path, UPLOADS_DIR);
+    const fixedVoiceWav = relink(r.master_voice_wav, OUTPUTS_DIR);
+    const fixedVoiceMp3 = relink(r.master_voice_mp3, OUTPUTS_DIR);
+    const fixedOutMp4 = relink(r.output_mp4, OUTPUTS_DIR);
+    const fixedOutSrt = relink(r.output_srt, OUTPUTS_DIR);
+    if (
+      fixedTitle !== r.title ||
+      fixedSrc !== r.source_video_name ||
+      fixedBgm !== r.bgm_name ||
+      fixedSrcPath !== r.source_video_path ||
+      fixedBgmPath !== r.bgm_path ||
+      fixedVoiceWav !== r.master_voice_wav ||
+      fixedVoiceMp3 !== r.master_voice_mp3 ||
+      fixedOutMp4 !== r.output_mp4 ||
+      fixedOutSrt !== r.output_srt
+    ) {
+      fixStmt.run(
+        fixedTitle,
+        fixedSrc,
+        fixedBgm,
+        fixedSrcPath,
+        fixedBgmPath,
+        fixedVoiceWav,
+        fixedVoiceMp3,
+        fixedOutMp4,
+        fixedOutSrt,
+        r.id
+      );
     }
   }
 }
