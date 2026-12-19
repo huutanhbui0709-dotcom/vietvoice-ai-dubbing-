@@ -299,6 +299,8 @@ export default function VideoStudioTab({ bootstrap }) {
   const [editorToolTab, setEditorToolTab] = useState('timeline'); // 'timeline' | 'voice' | 'trim' | 'freeze' | 'zoom' | 'audio' | 'subtitles'
 
   const [uploadingVideo, setUploadingVideo] = useState(false);
+  const [replacingVideo, setReplacingVideo] = useState(false);
+  const [replaceNotice, setReplaceNotice] = useState(null); // { tone: 'ok' | 'warn', text: string }
   const [uploadingBgm, setUploadingBgm] = useState(false);
   const [parsingMode, setParsingMode] = useState(''); // '' | 'ai' | 'heuristic'
   const [parseInfo, setParseInfo] = useState(null);
@@ -394,6 +396,7 @@ export default function VideoStudioTab({ bootstrap }) {
   const masterAudioRef = useRef(null);
   const segPreviewAudioRef = useRef(null);
   const videoInputRef = useRef(null);
+  const replaceVideoInputRef = useRef(null);
   const scriptFileInputRef = useRef(null);
   const bgmInputRef = useRef(null);
   const segmentListRef = useRef(null);
@@ -511,6 +514,11 @@ export default function VideoStudioTab({ bootstrap }) {
 
           const prevStatus = prevProjectStatusRef.current;
           prevProjectStatusRef.current = updated.status || '';
+          const sourceVideoChanged = Boolean(
+            projectRef.current &&
+              projectRef.current.id === updated.id &&
+              updated.sourceVideoVersion !== projectRef.current.sourceVideoVersion
+          );
 
           if (updated.masterVoiceVersion) {
             clearTimeout(syncingAudioTimerRef.current);
@@ -526,13 +534,22 @@ export default function VideoStudioTab({ bootstrap }) {
               prev &&
               (updated.updatedAt !== prev.updatedAt ||
                 updated.status === 'ready' ||
-                updated.status === 'completed') &&
-              (updated.hasMasterVoiceMp3 || updated.hasOutputMp4 || updated.bgmName !== prev.bgmName)
+                updated.status === 'completed' ||
+                sourceVideoChanged) &&
+              (updated.hasMasterVoiceMp3 ||
+                updated.hasOutputMp4 ||
+                updated.bgmName !== prev.bgmName ||
+                sourceVideoChanged)
             ) {
               mediaVersionRef.current = Date.now();
             }
             return nextState;
           });
+
+          if (sourceVideoChanged) {
+            mediaVersionRef.current = Date.now();
+            setPreviewMode('sync');
+          }
 
           if (
             typeof updated.rawScript === 'string' &&
@@ -895,6 +912,69 @@ export default function VideoStudioTab({ bootstrap }) {
       setErrorMsg(err.message);
     } finally {
       setUploadingVideo(false);
+    }
+  }
+
+  async function handleReplaceVideo(file) {
+    const current = projectRef.current || project;
+    if (!file || !current) return;
+    setErrorMsg('');
+    setReplaceNotice(null);
+    setReplacingVideo(true);
+    try {
+      videoRef.current?.pause();
+      masterAudioRef.current?.pause();
+      const res = await api.replaceSourceVideo(current.id, file);
+      const updated = res.project;
+      const oldDur = Number(res.previousDurationSec ?? current.videoDurationSec ?? 0);
+      const newDur = Number(updated.videoDurationSec || 0);
+      const durDiff = Math.abs(newDur - oldDur);
+
+      setProject((prev) => {
+        if (!prev || prev.id !== updated.id) return updated;
+        return {
+          ...prev,
+          hasSourceVideo: updated.hasSourceVideo,
+          sourceVideoVersion: updated.sourceVideoVersion,
+          sourceVideoName: updated.sourceVideoName,
+          videoDurationSec: updated.videoDurationSec,
+          videoWidth: updated.videoWidth,
+          videoHeight: updated.videoHeight,
+          videoFps: updated.videoFps,
+          hasAudio: updated.hasAudio,
+          hasOutputMp4: updated.hasOutputMp4,
+          outputMp4Version: updated.outputMp4Version,
+          outputSizeBytes: updated.outputSizeBytes,
+          status: updated.status,
+          stageMessage: updated.stageMessage,
+          updatedAt: updated.updatedAt,
+          editorConfig: {
+            ...prev.editorConfig,
+            trimStartSec: updated.editorConfig?.trimStartSec ?? prev.editorConfig?.trimStartSec,
+            trimEndSec: updated.editorConfig?.trimEndSec ?? prev.editorConfig?.trimEndSec
+          }
+        };
+      });
+
+      mediaVersionRef.current = Date.now();
+      setPreviewMode('sync');
+      await refreshProjectsList();
+
+      if (durDiff > 0.5) {
+        setReplaceNotice({
+          tone: 'warn',
+          text: `Đã thay video gốc "${updated.sourceVideoName}", nhưng độ dài lệch ${durDiff.toFixed(1)}s (${fmtTime(oldDur)} → ${fmtTime(newDur)}). Hãy kiểm tra lại các mốc thời gian và xuất lại MP4.`
+        });
+      } else {
+        setReplaceNotice({
+          tone: 'ok',
+          text: `Đã thay video gốc "${updated.sourceVideoName}". Kịch bản, giọng đọc, sticker & hiệu ứng được giữ nguyên — hãy xuất lại MP4 khi sẵn sàng.`
+        });
+      }
+    } catch (err) {
+      setErrorMsg(err.message);
+    } finally {
+      setReplacingVideo(false);
     }
   }
 
@@ -2147,6 +2227,17 @@ export default function VideoStudioTab({ bootstrap }) {
           e.target.value = '';
         }}
       />
+      <input
+        ref={replaceVideoInputRef}
+        type="file"
+        accept="video/mp4,video/quicktime,video/webm,video/x-matroska,.mp4,.mov,.webm,.mkv"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) handleReplaceVideo(f);
+          e.target.value = '';
+        }}
+      />
 
       {!hasActiveProject ? (
         <>
@@ -2506,6 +2597,32 @@ export default function VideoStudioTab({ bootstrap }) {
             </div>
           )}
 
+          {replaceNotice && (
+            <div
+              className={`text-xs rounded-xl px-3.5 py-2 flex items-center justify-between gap-2 shrink-0 border ${
+                replaceNotice.tone === 'warn'
+                  ? 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+                  : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
+              }`}
+            >
+              <div className="flex items-start gap-2">
+                {replaceNotice.tone === 'warn' ? (
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" />
+                ) : (
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-400" />
+                )}
+                <span>{replaceNotice.text}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReplaceNotice(null)}
+                className="text-[11px] opacity-70 hover:opacity-100 px-1.5 py-0.5 rounded shrink-0"
+              >
+                Đóng
+              </button>
+            </div>
+          )}
+
           {/* Vivid Compact Progress Banner while Synthesizing or Rendering MP4 (never shoves video off-screen) */}
           {(isBusy || project.status === 'failed') && (
             <div
@@ -2637,6 +2754,20 @@ export default function VideoStudioTab({ bootstrap }) {
                     <span className="hidden sm:inline text-[11px] font-mono text-slate-500">
                       {project.videoWidth}×{project.videoHeight}
                     </span>
+                    <button
+                      type="button"
+                      disabled={replacingVideo || project.status === 'rendering'}
+                      onClick={() => replaceVideoInputRef.current?.click()}
+                      className="inline-flex items-center gap-1 bg-slate-950 hover:bg-slate-800 border border-slate-700 hover:border-indigo-500/60 disabled:opacity-45 text-slate-200 text-[11px] font-medium px-2 py-1 rounded-lg transition shrink-0"
+                      title="Thay file video gốc mới nhưng vẫn giữ nguyên toàn bộ kịch bản, giọng đọc, sticker, đóng băng, zoom & phụ đề"
+                    >
+                      {replacingVideo ? (
+                        <Loader2 className="w-3 h-3 animate-spin text-indigo-400" />
+                      ) : (
+                        <RefreshCw className="w-3 h-3 text-indigo-300" />
+                      )}
+                      <span>{replacingVideo ? 'Đang thay...' : 'Thay video gốc'}</span>
+                    </button>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -2820,7 +2951,7 @@ export default function VideoStudioTab({ bootstrap }) {
                           key={
                             previewMode === 'final' && project.hasOutputMp4
                               ? `final-${project.id}-${project.outputMp4Version || mediaVersionRef.current}`
-                              : `src-${project.id}`
+                              : `src-${project.id}-${project.sourceVideoVersion || ''}`
                           }
                           ref={videoRef}
                           onClick={togglePlayPause}
@@ -2832,7 +2963,7 @@ export default function VideoStudioTab({ bootstrap }) {
                           src={withAuthCode(
                             previewMode === 'final' && project.hasOutputMp4
                               ? `/api/video-projects/${project.id}/output.mp4?v=${project.outputMp4Version || mediaVersionRef.current}`
-                              : `/api/video-projects/${project.id}/source-video`
+                              : `/api/video-projects/${project.id}/source-video${project.sourceVideoVersion ? `?v=${encodeURIComponent(project.sourceVideoVersion)}` : ''}`
                           )}
                           className="w-full h-full block cursor-pointer"
                         />

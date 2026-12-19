@@ -380,7 +380,7 @@ function nextVersionedVoiceTs() {
   return lastMasterVoiceTs;
 }
 
-function scheduleFileCleanup(paths = []) {
+export function scheduleFileCleanup(paths = []) {
   const unique = [...new Set(paths.filter(Boolean))];
   if (unique.length === 0) return;
   const t = setTimeout(() => {
@@ -1882,6 +1882,15 @@ export function formatVideoProjectRow(row) {
   );
   const scheduled = computeTimelineSchedule(hydratedSegments, editorConfig, totalTimelineDur);
 
+  const hasSourceVideo = Boolean(row.source_video_path && fs.existsSync(row.source_video_path));
+  let sourceVideoVersion = '';
+  if (hasSourceVideo) {
+    try {
+      sourceVideoVersion = path.basename(row.source_video_path, path.extname(row.source_video_path));
+    } catch {
+      sourceVideoVersion = String(Date.now());
+    }
+  }
   const hasMasterVoiceMp3 = Boolean(row.master_voice_mp3 && fs.existsSync(row.master_voice_mp3));
   const hasOutputMp4 = Boolean(row.output_mp4 && fs.existsSync(row.output_mp4));
   let masterVoiceVersion = 0;
@@ -1912,7 +1921,8 @@ export function formatVideoProjectRow(row) {
     stageMessage: row.stage_message,
     activeSynthSegId: qState.activeSynthSegId,
     queuedSynthSegIds: qState.queuedSynthSegIds,
-    hasSourceVideo: Boolean(row.source_video_path && fs.existsSync(row.source_video_path)),
+    hasSourceVideo,
+    sourceVideoVersion,
     sourceVideoName: row.source_video_name,
     videoDurationSec: row.video_duration_sec,
     videoWidth: row.video_width,

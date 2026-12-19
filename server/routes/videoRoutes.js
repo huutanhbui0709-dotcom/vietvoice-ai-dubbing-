@@ -29,6 +29,7 @@ import {
   listVideoProjects,
   probeVideoMetadata,
   renderVideoProjectMp4,
+  scheduleFileCleanup,
   syncMasterVoiceForProject,
   videoEvents
 } from '../services/videoStudioService.js';
@@ -163,6 +164,115 @@ router.post('/upload', diskUpload.single('video'), async (req, res) => {
       fs.promises.unlink(req.file.path).catch(() => {});
     }
     res.status(400).json({ error: err.message || 'Không thể đọc thông số video tải lên.' });
+  }
+});
+
+router.post('/:id/replace-video', diskUpload.single('video'), async (req, res) => {
+  try {
+    const row = db.prepare('SELECT * FROM video_projects WHERE id = ?').get(req.params.id);
+    if (!row) {
+      if (req.file?.path) fs.promises.unlink(req.file.path).catch(() => {});
+      return res.status(404).json({ error: 'Không tìm thấy dự án video.' });
+    }
+    if (row.status === 'rendering') {
+      if (req.file?.path) fs.promises.unlink(req.file.path).catch(() => {});
+      return res.status(409).json({
+        error: 'Dự án đang xuất MP4. Vui lòng chờ hoàn tất rồi thay video gốc.'
+      });
+    }
+    if (!req.file) {
+      return res.status(400).json({ error: 'Vui lòng chọn file video (.mp4, .mov, .webm, .mkv).' });
+    }
+
+    const originalFilename = decodeMulterFilename(req.file.originalname);
+    const meta = await probeVideoMetadata(req.file.path);
+
+    let cfg = { ...DEFAULT_EDITOR_CONFIG };
+    try {
+      cfg = { ...DEFAULT_EDITOR_CONFIG, ...JSON.parse(row.editor_config_json || '{}') };
+    } catch {}
+
+    const prevDur = Number(row.video_duration_sec || 0);
+    const curTrimStart = Number(cfg.trimStartSec ?? 0);
+    const curTrimEnd = Number(cfg.trimEndSec ?? prevDur);
+    if (
+      !Number.isFinite(curTrimEnd) ||
+      curTrimEnd <= 0 ||
+      Math.abs(curTrimEnd - prevDur) <= 0.25 ||
+      curTrimEnd > meta.durationSec
+    ) {
+      cfg.trimEndSec = meta.durationSec;
+    }
+    if (!Number.isFinite(curTrimStart) || curTrimStart < 0 || curTrimStart >= cfg.trimEndSec) {
+      cfg.trimStartSec = 0;
+    }
+
+    const hasReadyMaster = Boolean(row.master_voice_mp3 && fs.existsSync(row.master_voice_mp3));
+    const nextStatus =
+      row.status === 'synthesizing'
+        ? 'synthesizing'
+        : row.status === 'completed'
+          ? hasReadyMaster
+            ? 'ready'
+            : 'draft'
+          : row.status;
+    const nextStageMessage =
+      row.status === 'synthesizing'
+        ? row.stage_message
+        : `Đã thay video gốc (${originalFilename}). Hãy kiểm tra & xuất lại MP4.`;
+
+    const oldFiles = [];
+    if (row.source_video_path && row.source_video_path !== req.file.path) {
+      oldFiles.push(row.source_video_path);
+    }
+    if (row.output_mp4) {
+      oldFiles.push(row.output_mp4);
+    }
+
+    db.prepare(`
+      UPDATE video_projects
+      SET source_video_path = ?,
+          source_video_name = ?,
+          video_duration_sec = ?,
+          video_width = ?,
+          video_height = ?,
+          video_fps = ?,
+          has_audio = ?,
+          editor_config_json = ?,
+          output_mp4 = '',
+          output_size_bytes = 0,
+          status = ?,
+          stage_message = ?,
+          updated_at = ?
+      WHERE id = ?
+    `).run(
+      req.file.path,
+      originalFilename,
+      meta.durationSec,
+      meta.width,
+      meta.height,
+      meta.fps,
+      meta.hasAudio ? 1 : 0,
+      JSON.stringify(cfg),
+      nextStatus,
+      nextStageMessage,
+      nowIso(),
+      req.params.id
+    );
+
+    scheduleFileCleanup(oldFiles);
+    emitProjectUpdate(req.params.id, { sourceClientId: req.get('x-client-id') || '' });
+    emitVideoListChanged(req.params.id);
+
+    res.json({
+      project: withProjectManage(getVideoProjectById(req.params.id), req),
+      previousDurationSec: prevDur
+    });
+  } catch (err) {
+    if (req.file?.path && fs.existsSync(req.file.path)) {
+      fs.promises.unlink(req.file.path).catch(() => {});
+    }
+    res.status(400).json({ error: err.message || 'Không thể đọc thông số video mới.' });
   }
 });
 

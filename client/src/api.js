@@ -170,6 +170,11 @@ export const api = {
     if (createdBy) fd.append('createdBy', createdBy);
     return request('/api/video-projects/upload', { method: 'POST', body: fd });
   },
+  replaceSourceVideo: (id, file) => {
+    const fd = new FormData();
+    fd.append('video', file);
+    return request(`/api/video-projects/${id}/replace-video`, { method: 'POST', body: fd });
+  },
   uploadVideoBgm: (id, file) => {
     const fd = new FormData();
     fd.append('bgm', file);
