@@ -473,6 +473,77 @@ function buildSegmentCacheKey({ modelId, text, voiceId, styleId, baseSpeed }) {
     .digest('hex');
 }
 
+function getPcmWavDurationSync(wavPath) {
+  try {
+    const st = fs.statSync(wavPath);
+    if (st.size <= 44) return 0;
+    return Number(((st.size - 44) / (SAMPLE_RATE * 2)).toFixed(3));
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Re-link any segment whose wavPath was cleared (e.g. after script re-parse, Undo,
+ * collaborator edit, or moved data/ folder) back to its existing cached WAV on disk.
+ */
+export function hydrateSegmentsFromCache(segments = [], config = {}, lockedModelId = '') {
+  if (!Array.isArray(segments) || segments.length === 0) return [];
+  const mergedCfg = { ...DEFAULT_EDITOR_CONFIG, ...(config || {}) };
+  let orderedIds = null;
+
+  return segments.map((seg) => {
+    if (!seg) return seg;
+    if (seg.wavPath && fs.existsSync(seg.wavPath)) {
+      const dur = Number(seg.rawDurationSec || 0) || getPcmWavDurationSync(seg.wavPath);
+      if (dur >= 0.08) {
+        return seg.rawDurationSec === dur ? seg : { ...seg, rawDurationSec: dur };
+      }
+    }
+
+    // 1. Check same filename inside current CACHE_DIR (handles moved data/ directory)
+    if (seg.wavPath) {
+      const relocated = path.join(CACHE_DIR, path.basename(seg.wavPath));
+      if (fs.existsSync(relocated)) {
+        const dur = Number(seg.rawDurationSec || 0) || getPcmWavDurationSync(relocated);
+        if (dur >= 0.08) {
+          return { ...seg, wavPath: relocated, rawDurationSec: dur };
+        }
+      }
+    }
+
+    // 2. Deterministic cache lookup by spokenText + voiceId + styleId + baseSpeed
+    const spoken = String(seg.spokenText || seg.subtitleText || '').trim();
+    if (!spoken) return seg;
+
+    if (!orderedIds) {
+      try {
+        orderedIds = getOrderedTtsModels(mergedCfg.routingStrategy).map((m) => m.id);
+      } catch {
+        orderedIds = [];
+      }
+    }
+    const candidateModels = [...new Set([seg.modelId, lockedModelId, ...orderedIds].filter(Boolean))];
+    for (const modelId of candidateModels) {
+      const cacheKey = buildSegmentCacheKey({
+        modelId,
+        text: spoken,
+        voiceId: mergedCfg.voiceId,
+        styleId: mergedCfg.styleId,
+        baseSpeed: mergedCfg.baseSpeed
+      });
+      const cachedWav = path.join(CACHE_DIR, `vseg_${cacheKey}.wav`);
+      if (fs.existsSync(cachedWav)) {
+        const dur = getPcmWavDurationSync(cachedWav);
+        if (dur >= 0.08) {
+          return { ...seg, wavPath: cachedWav, modelId, rawDurationSec: dur };
+        }
+      }
+    }
+    return seg;
+  });
+}
+
 function isPermanentModelFailure(err) {
   const text = `${err?.message || ''} ${JSON.stringify(err?.attempts || [])}`.toLowerCase();
   return (
@@ -548,11 +619,19 @@ export async function synthesizeVideoProjectSegments(
     const errors = [];
 
     for (const candidateModel of modelQueue) {
-      const working = segments.map((s) => ({ ...s }));
+      const working = hydrateSegmentsFromCache(
+        segments.map((s) => ({ ...s })),
+        config,
+        onlySegmentId ? row.locked_model_id || candidateModel.id : candidateModel.id
+      );
       let okAll = true;
       const targets = onlySegmentId
         ? working.filter((s) => s.id === onlySegmentId)
         : working;
+
+      if (onlySegmentId && targets.length === 0) {
+        throw new Error('Không tìm thấy phân đoạn cần tạo lại giọng (có thể danh sách vừa thay đổi).');
+      }
 
       for (let tIdx = 0; tIdx < targets.length; tIdx++) {
         const seg = targets[tIdx];
@@ -984,7 +1063,11 @@ export async function renderVideoProjectMp4(projectId) {
   }
 
   const config = { ...DEFAULT_EDITOR_CONFIG, ...JSON.parse(row.editor_config_json || '{}') };
-  const rawSegments = JSON.parse(row.segments_json || '[]');
+  const rawSegments = hydrateSegmentsFromCache(
+    JSON.parse(row.segments_json || '[]'),
+    config,
+    row.locked_model_id
+  );
   let rawStickers = [];
   try {
     rawStickers = JSON.parse(row.stickers_json || '[]');
@@ -1442,7 +1525,8 @@ export function formatVideoProjectRow(row) {
     editorConfig = { ...DEFAULT_EDITOR_CONFIG, ...JSON.parse(row.editor_config_json || '{}') };
   } catch {}
 
-  const scheduled = computeTimelineSchedule(segments, editorConfig, row.video_duration_sec);
+  const hydratedSegments = hydrateSegmentsFromCache(segments, editorConfig, row.locked_model_id);
+  const scheduled = computeTimelineSchedule(hydratedSegments, editorConfig, row.video_duration_sec);
 
   return {
     id: row.id,

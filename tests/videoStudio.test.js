@@ -10,7 +10,7 @@ const execFileAsync = promisify(execFile);
 const testDataDir = path.join(os.tmpdir(), `vietvoice-test-video-${Date.now()}`);
 process.env.DATA_DIR = testDataDir;
 
-const { db } = await import('../server/services/db.js');
+const { CACHE_DIR, db } = await import('../server/services/db.js');
 const {
   parseTimelineScriptHeuristic,
   parseTimelineScriptSmart
@@ -20,6 +20,7 @@ const {
   convertSegmentToTrimmedWav,
   exportVideoProjectCapCutZip,
   getVideoProjectById,
+  hydrateSegmentsFromCache,
   probeVideoMetadata,
   renderVideoProjectMp4
 } = await import('../server/services/videoStudioService.js');
@@ -445,5 +446,66 @@ with zipfile.ZipFile(sys.argv[1], 'r') as zf:
     assert.equal(inspected.videos.length, 4); // 1 source video + 3 sticker PNGs
     assert.ok(inspected.videos.every((p) => p.startsWith('##_draftpath_placeholder_')));
     assert.ok(inspected.audios.every((p) => p.startsWith('##_draftpath_placeholder_')));
+  });
+
+  it('auto-hydrates segment audio from CACHE_DIR after wavPath is cleared or relocated', async () => {
+    const cryptoMod = await import('node:crypto');
+    const text = 'Khách hàng trong khu vực.';
+    const modelId = 'edge:Edge-Neural';
+    const voiceId = 'kore';
+    const styleId = 'natural';
+    const baseSpeed = 1.0;
+
+    const cacheKey = cryptoMod.default
+      .createHash('sha256')
+      .update(
+        JSON.stringify({
+          v: 'vid_seg_v1',
+          modelId,
+          text,
+          voiceId,
+          styleId,
+          baseSpeed: Number(baseSpeed).toFixed(2)
+        })
+      )
+      .digest('hex');
+    const cachedWav = path.join(CACHE_DIR, `vseg_${cacheKey}.wav`);
+    const pcm = createSinePcm({ durationSec: 1.2 });
+    await convertSegmentToTrimmedWav({
+      audioBuffer: pcm,
+      mimeType: 'audio/L16;rate=24000;channels=1',
+      outWavPath: cachedWav,
+      baseSpeed: 1.0
+    });
+
+    const hydrated = hydrateSegmentsFromCache(
+      [
+        {
+          id: 'seg-cleared',
+          startSec: 0,
+          endSec: 5,
+          spokenText: text,
+          subtitleText: text,
+          wavPath: '',
+          rawDurationSec: 0
+        },
+        {
+          id: 'seg-moved',
+          startSec: 5,
+          endSec: 10,
+          spokenText: 'Đoạn di chuyển thư mục.',
+          subtitleText: 'Đoạn di chuyển thư mục.',
+          wavPath: `C:\\OldServerPath\\data\\cache\\${path.basename(cachedWav)}`,
+          rawDurationSec: 0
+        }
+      ],
+      { voiceId, styleId, baseSpeed },
+      modelId
+    );
+
+    assert.equal(hydrated[0].wavPath, cachedWav);
+    assert.ok(hydrated[0].rawDurationSec > 0.5);
+    assert.equal(hydrated[1].wavPath, cachedWav);
+    assert.ok(hydrated[1].rawDurationSec > 0.5);
   });
 });

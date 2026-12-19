@@ -1334,14 +1334,23 @@ export default function VideoStudioTab({ bootstrap }) {
       clearTimeout(saveTimerRef.current);
       pendingPatchRef.current = {};
       saveSeqRef.current += 1;
-      await api.updateVideoProject(project.id, {
-        title: project.title,
-        segments: project.segments,
-        stickers: project.stickers || [],
-        editorConfig: project.editorConfig
-      });
+      const savePayload = onlySegmentId
+        ? { segments: project.segments }
+        : {
+            title: project.title,
+            segments: project.segments,
+            stickers: project.stickers || [],
+            editorConfig: project.editorConfig
+          };
+      const saveRes = await api.updateVideoProject(project.id, savePayload);
+      if (saveRes?.project) {
+        setProject((prev) => mergeServerProject(prev, saveRes.project));
+      }
 
-      await api.synthesizeVideoProject(project.id, { onlySegmentId });
+      const synthRes = await api.synthesizeVideoProject(project.id, { onlySegmentId });
+      if (synthRes?.project) {
+        setProject((prev) => mergeServerProject(prev, synthRes.project));
+      }
       if (!sseRef.current || sseRef.current.readyState === 2) {
         attachSse(project.id);
       }
@@ -3434,9 +3443,11 @@ export default function VideoStudioTab({ bootstrap }) {
                                         scrollTimeline: false
                                       });
                                     }}
-                                    title={`#${seg.index} (${fmtTime(sStart)} → ${fmtTime(sEnd)}): ${seg.subtitleText}`}
+                                    title={`#${seg.index} (${fmtTime(sStart)} → ${fmtTime(sEnd)})${seg.hasAudio ? '' : ' [Chưa có giọng đọc]'}: ${seg.subtitleText}`}
                                     style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
-                                    className={`absolute top-[5px] bottom-[5px] rounded-md border px-2 flex items-center overflow-hidden text-[10px] font-semibold transition ${colorCls} ${
+                                    className={`absolute top-[5px] bottom-[5px] rounded-md border ${
+                                      seg.hasAudio ? '' : 'border-dashed opacity-75'
+                                    } px-2 flex items-center overflow-hidden text-[10px] font-semibold transition ${colorCls} ${
                                       isSel ? 'ring-2 ring-white shadow-md z-10' : 'hover:brightness-110'
                                     }`}
                                   >

@@ -24,6 +24,7 @@ import {
   emitVideoListChanged,
   exportVideoProjectCapCutZip,
   getVideoProjectById,
+  hydrateSegmentsFromCache,
   listVideoProjects,
   probeVideoMetadata,
   renderVideoProjectMp4,
@@ -222,6 +223,40 @@ router.post('/:id/parse-script', async (req, res) => {
       useDictionary: true
     });
 
+    // Preserve existing generated audio for unchanged segments instead of wiping all to 0/N
+    let prevSegments = [];
+    let editorConfig = { ...DEFAULT_EDITOR_CONFIG };
+    try {
+      prevSegments = JSON.parse(row.segments_json || '[]');
+    } catch {}
+    try {
+      editorConfig = { ...DEFAULT_EDITOR_CONFIG, ...JSON.parse(row.editor_config_json || '{}') };
+    } catch {}
+
+    const prevByText = new Map();
+    for (const s of prevSegments) {
+      const key = String(s.spokenText || s.subtitleText || '').trim();
+      if (key && s.wavPath) prevByText.set(key, s);
+    }
+
+    const mergedParsed = hydrateSegmentsFromCache(
+      parsed.segments.map((seg) => {
+        const key = String(seg.spokenText || seg.subtitleText || '').trim();
+        const prev = prevByText.get(key);
+        if (prev && prev.wavPath) {
+          return {
+            ...seg,
+            wavPath: prev.wavPath,
+            modelId: prev.modelId || '',
+            rawDurationSec: prev.rawDurationSec || 0
+          };
+        }
+        return seg;
+      }),
+      editorConfig,
+      row.locked_model_id
+    );
+
     db.prepare(`
       UPDATE video_projects
       SET raw_script = ?, segments_json = ?,
@@ -229,8 +264,8 @@ router.post('/:id/parse-script', async (req, res) => {
       WHERE id = ?
     `).run(
       rawScript,
-      JSON.stringify(parsed.segments),
-      `Đã phân tích ${parsed.segments.length} phân đoạn (${parsed.usedModel}).`,
+      JSON.stringify(mergedParsed),
+      `Đã phân tích ${mergedParsed.length} phân đoạn (${parsed.usedModel}).`,
       nowIso(),
       req.params.id
     );
@@ -267,19 +302,28 @@ router.put('/:id', (req, res) => {
   let nextSegments = existingSegments;
   if (Array.isArray(req.body?.segments)) {
     const oldById = new Map(existingSegments.map((s) => [s.id, s]));
+    const oldByText = new Map();
+    for (const s of existingSegments) {
+      const k = String(s.spokenText || s.subtitleText || '').trim();
+      if (k && s.wavPath) oldByText.set(k, s);
+    }
     nextSegments = req.body.segments
       .map((incoming, idx) => {
         const id = incoming.id || crypto.randomUUID();
-        const prev = oldById.get(id);
         const startSec = Math.max(0, Number(incoming.startSec || 0));
         const endSec = Math.max(startSec + 0.3, Number(incoming.endSec || startSec + 3));
         const subtitleText = String(incoming.subtitleText ?? '').trim();
         const spokenText = String(incoming.spokenText ?? subtitleText).trim();
 
-        const keepAudio =
-          prev &&
-          prev.wavPath &&
-          String(prev.spokenText || prev.subtitleText || '').trim() === spokenText;
+        const prevById = oldById.get(id);
+        const prev =
+          prevById &&
+          prevById.wavPath &&
+          String(prevById.spokenText || prevById.subtitleText || '').trim() === spokenText
+            ? prevById
+            : oldByText.get(spokenText) || null;
+
+        const keepAudio = Boolean(prev && prev.wavPath);
 
         return {
           id,
@@ -305,10 +349,10 @@ router.put('/:id', (req, res) => {
   let nextConfig = prevConfig;
   if (req.body?.editorConfig && typeof req.body.editorConfig === 'object') {
     nextConfig = { ...prevConfig, ...req.body.editorConfig };
-    // If voice/baseSpeed changed, invalidate segment wavPath bindings so user sees fresh synthesis is needed
+    // If voice/baseSpeed genuinely changed, rebind segment audio from cache for the new voice/speed
     if (
       nextConfig.voiceId !== prevConfig.voiceId ||
-      Number(nextConfig.baseSpeed).toFixed(2) !== Number(prevConfig.baseSpeed).toFixed(2)
+      Number(nextConfig.baseSpeed || 1).toFixed(2) !== Number(prevConfig.baseSpeed || 1).toFixed(2)
     ) {
       nextSegments = nextSegments.map((s) => ({
         ...s,
@@ -318,6 +362,8 @@ router.put('/:id', (req, res) => {
       }));
     }
   }
+
+  nextSegments = hydrateSegmentsFromCache(nextSegments, nextConfig, row.locked_model_id);
 
   let nextStickers = [];
   try {
@@ -482,10 +528,18 @@ router.get('/:id/master-voice.mp3', (req, res) => {
 
 router.get('/:id/segments/:segId/audio', (req, res) => {
   const row = db
-    .prepare('SELECT segments_json FROM video_projects WHERE id = ?')
+    .prepare('SELECT segments_json, editor_config_json, locked_model_id FROM video_projects WHERE id = ?')
     .get(req.params.id);
   if (!row) return res.status(404).json({ error: 'Không tìm thấy dự án.' });
-  const segs = JSON.parse(row.segments_json || '[]');
+  let editorConfig = { ...DEFAULT_EDITOR_CONFIG };
+  try {
+    editorConfig = { ...DEFAULT_EDITOR_CONFIG, ...JSON.parse(row.editor_config_json || '{}') };
+  } catch {}
+  const segs = hydrateSegmentsFromCache(
+    JSON.parse(row.segments_json || '[]'),
+    editorConfig,
+    row.locked_model_id
+  );
   const seg = segs.find((s) => s.id === req.params.segId);
   if (!seg || !seg.wavPath || !fs.existsSync(seg.wavPath)) {
     return res.status(404).json({ error: 'Đoạn này chưa tạo âm thanh.' });
