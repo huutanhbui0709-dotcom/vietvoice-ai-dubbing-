@@ -1738,10 +1738,13 @@ export default function VideoStudioTab({ bootstrap }) {
             <div className="flex flex-wrap items-center gap-2">
               {projectsList.length > 0 && (
                 <select
-                  value={project?.id || ''}
-                  onChange={(e) => selectProjectById(e.target.value)}
-                  className="bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white max-w-[220px]"
+                  value=""
+                  onChange={(e) => {
+                    if (e.target.value) selectProjectById(e.target.value);
+                  }}
+                  className="bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-white max-w-[260px]"
                 >
+                  <option value="">-- Mở dự án hiện có ({projectsList.length}) --</option>
                   {projectsList.map((p) => {
                     const isSharedFromOther =
                       p.isShared && !p.canManage && p.workspaceId && p.workspaceId !== myWorkspaceId;
@@ -1822,6 +1825,45 @@ export default function VideoStudioTab({ bootstrap }) {
                 Sau khi tải video lên, bạn chỉ cần dán kịch bản (SRT, mốc giờ tự do hoặc văn bản từ AI khác), hệ thống sẽ tự động gắn giọng đọc vào từng mốc thời gian và mở bàn dựng timeline online.
               </p>
             </div>
+
+            {projectsList.length > 0 && (
+              <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-2.5">
+                <div className="text-xs font-semibold text-slate-200">
+                  Mở nhanh dự án hiện có / Team đang chia sẻ ({projectsList.length})
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                  {projectsList.map((p) => {
+                    const isSharedFromOther =
+                      p.isShared && !p.canManage && p.workspaceId && p.workspaceId !== myWorkspaceId;
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => selectProjectById(p.id)}
+                        className="text-left bg-slate-950 hover:bg-slate-800/80 border border-slate-800 hover:border-indigo-500/50 rounded-xl px-3 py-2.5 flex items-center justify-between gap-2 transition"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold text-white truncate">
+                            {p.title}
+                          </div>
+                          <div className="text-[11px] text-slate-400 flex items-center gap-1.5 mt-0.5">
+                            <span className="font-mono">{fmtTime(p.videoDurationSec, false)}</span>
+                            {isSharedFromOther ? (
+                              <span className="text-sky-300">• Chia sẻ bởi {p.createdBy || 'Team'}</span>
+                            ) : p.isShared ? (
+                              <span className="text-sky-300">• Đang chia sẻ chung</span>
+                            ) : (
+                              <span>• Riêng tư</span>
+                            )}
+                          </div>
+                        </div>
+                        <ArrowRight className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
         </>
       ) : (
