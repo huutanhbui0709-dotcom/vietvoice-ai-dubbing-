@@ -457,6 +457,73 @@ export async function assembleMasterVoiceTrack({
   return { masterWavPath: normMasterWav, masterMp3Path: normMasterMp3 };
 }
 
+const masterSyncLocks = new Map();
+
+/**
+ * Re-assemble master-voice.mp3/wav & output.srt from already-cached segment WAVs whenever
+ * segment timestamps, freeze intervals, or fitMode/maxAutoSpeed change (fast, 0 TTS calls).
+ */
+export async function syncMasterVoiceForProject(projectId) {
+  const prev = masterSyncLocks.get(projectId) || Promise.resolve();
+  const run = prev
+    .catch(() => {})
+    .then(async () => {
+      const row = db.prepare('SELECT * FROM video_projects WHERE id = ?').get(projectId);
+      if (!row) return null;
+      if (row.status === 'synthesizing' || row.status === 'rendering') return null;
+
+      let config = { ...DEFAULT_EDITOR_CONFIG };
+      let segments = [];
+      try {
+        config = { ...DEFAULT_EDITOR_CONFIG, ...JSON.parse(row.editor_config_json || '{}') };
+      } catch {}
+      try {
+        segments = JSON.parse(row.segments_json || '[]');
+      } catch {}
+
+      const hydrated = hydrateSegmentsFromCache(segments, config, row.locked_model_id);
+      const totalTimelineDur = getEditedTimelineDurationSec(
+        row.video_duration_sec,
+        config.freezeEffects
+      );
+      const scheduled = computeTimelineSchedule(hydrated, config, totalTimelineDur);
+      const hasReady = scheduled.some((s) => s.wavPath && fs.existsSync(s.wavPath));
+      if (!hasReady) return null;
+
+      const { masterWavPath, masterMp3Path } = await assembleMasterVoiceTrack({
+        projectId,
+        scheduledSegments: scheduled,
+        totalDurationSec: totalTimelineDur
+      });
+
+      const srtPath = path.join(OUTPUTS_DIR, `vid_${projectId}.srt`);
+      await fs.promises.writeFile(srtPath, exportSegmentsToSrt(scheduled), 'utf8');
+
+      db.prepare(`
+        UPDATE video_projects
+        SET segments_json = ?, master_voice_wav = ?, master_voice_mp3 = ?, output_srt = ?, updated_at = ?
+        WHERE id = ?
+      `).run(
+        JSON.stringify(scheduled),
+        masterWavPath,
+        masterMp3Path,
+        srtPath,
+        nowIso(),
+        projectId
+      );
+      return { masterWavPath, masterMp3Path, srtPath };
+    });
+
+  masterSyncLocks.set(projectId, run);
+  try {
+    return await run;
+  } finally {
+    if (masterSyncLocks.get(projectId) === run) {
+      masterSyncLocks.delete(projectId);
+    }
+  }
+}
+
 function buildSegmentCacheKey({ modelId, text, voiceId, styleId, baseSpeed }) {
   return crypto
     .createHash('sha256')
@@ -1528,6 +1595,21 @@ export function formatVideoProjectRow(row) {
   const hydratedSegments = hydrateSegmentsFromCache(segments, editorConfig, row.locked_model_id);
   const scheduled = computeTimelineSchedule(hydratedSegments, editorConfig, row.video_duration_sec);
 
+  const hasMasterVoiceMp3 = Boolean(row.master_voice_mp3 && fs.existsSync(row.master_voice_mp3));
+  const hasOutputMp4 = Boolean(row.output_mp4 && fs.existsSync(row.output_mp4));
+  let masterVoiceVersion = 0;
+  let outputMp4Version = 0;
+  if (hasMasterVoiceMp3) {
+    try {
+      masterVoiceVersion = Math.floor(fs.statSync(row.master_voice_mp3).mtimeMs);
+    } catch {}
+  }
+  if (hasOutputMp4) {
+    try {
+      outputMp4Version = Math.floor(fs.statSync(row.output_mp4).mtimeMs);
+    } catch {}
+  }
+
   return {
     id: row.id,
     workspaceId: row.workspace_id || '',
@@ -1567,8 +1649,10 @@ export function formatVideoProjectRow(row) {
     editorConfig,
     stickers,
     lockedModelId: row.locked_model_id,
-    hasMasterVoiceMp3: Boolean(row.master_voice_mp3 && fs.existsSync(row.master_voice_mp3)),
-    hasOutputMp4: Boolean(row.output_mp4 && fs.existsSync(row.output_mp4)),
+    hasMasterVoiceMp3,
+    masterVoiceVersion,
+    hasOutputMp4,
+    outputMp4Version,
     hasOutputSrt: Boolean(row.output_srt && fs.existsSync(row.output_srt)),
     outputSizeBytes: row.output_size_bytes,
     errorMessage: row.error_message,

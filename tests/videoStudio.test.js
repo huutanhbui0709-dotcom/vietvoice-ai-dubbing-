@@ -22,7 +22,8 @@ const {
   getVideoProjectById,
   hydrateSegmentsFromCache,
   probeVideoMetadata,
-  renderVideoProjectMp4
+  renderVideoProjectMp4,
+  syncMasterVoiceForProject
 } = await import('../server/services/videoStudioService.js');
 
 const USER_37_SEGMENT_SCRIPT = `
@@ -507,5 +508,54 @@ with zipfile.ZipFile(sys.argv[1], 'r') as zf:
     assert.ok(hydrated[0].rawDurationSec > 0.5);
     assert.equal(hydrated[1].wavPath, cachedWav);
     assert.ok(hydrated[1].rawDurationSec > 0.5);
+  });
+
+  it('re-assembles master-voice.mp3 and updates SRT & masterVoiceVersion when segment timestamps change', async () => {
+    const projectId = 'proj-resync-test';
+    const wavPath = path.join(CACHE_DIR, 'resync_seg1.wav');
+    await convertSegmentToTrimmedWav({
+      audioBuffer: createSinePcm({ durationSec: 1.0 }),
+      mimeType: 'audio/L16;rate=24000;channels=1',
+      outWavPath: wavPath,
+      baseSpeed: 1.0
+    });
+
+    const now = new Date().toISOString();
+    db.prepare(`
+      INSERT INTO video_projects (
+        id, title, created_by, status, progress, source_video_path, source_video_name,
+        video_duration_sec, video_width, video_height, video_fps, has_audio,
+        segments_json, editor_config_json, created_at, updated_at
+      ) VALUES (?, ?, ?, 'ready', 100, '', 'demo.mp4', 25, 1280, 720, 30, 0, ?, '{}', ?, ?)
+    `).run(
+      projectId,
+      'Resync Demo',
+      'tester',
+      JSON.stringify([
+        {
+          id: 's1',
+          index: 1,
+          startSec: 18.0,
+          endSec: 21.0,
+          subtitleText: 'Hiển thị thông báo thành công!',
+          spokenText: 'Hiển thị thông báo thành công!',
+          wavPath,
+          rawDurationSec: 1.0
+        }
+      ]),
+      now,
+      now
+    );
+
+    const res = await syncMasterVoiceForProject(projectId);
+    assert.ok(res?.masterMp3Path && fs.existsSync(res.masterMp3Path));
+    assert.ok(res?.srtPath && fs.existsSync(res.srtPath));
+
+    const srtContent = fs.readFileSync(res.srtPath, 'utf8');
+    assert.ok(srtContent.includes('00:00:18,000 --> 00:00:21,000'));
+
+    const proj = getVideoProjectById(projectId);
+    assert.ok(proj.hasMasterVoiceMp3);
+    assert.ok(proj.masterVoiceVersion > 0);
   });
 });

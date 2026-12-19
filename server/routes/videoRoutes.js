@@ -16,7 +16,7 @@ import {
   decodeMulterFilename,
   sanitizeDownloadFilename
 } from '../services/filenameUtils.js';
-import { parseTimelineScriptSmart } from '../services/scriptParser.js';
+import { exportSegmentsToSrt, parseTimelineScriptSmart } from '../services/scriptParser.js';
 import {
   DEFAULT_EDITOR_CONFIG,
   deleteVideoProject,
@@ -28,6 +28,7 @@ import {
   listVideoProjects,
   probeVideoMetadata,
   renderVideoProjectMp4,
+  syncMasterVoiceForProject,
   synthesizeVideoProjectSegments,
   videoEvents
 } from '../services/videoStudioService.js';
@@ -286,12 +287,21 @@ router.post('/:id/parse-script', async (req, res) => {
   }
 });
 
-router.put('/:id', (req, res) => {
+function segmentTimingKey(segs = []) {
+  return segs
+    .map(
+      (s) =>
+        `${s.id}:${Number(s.startSec || 0).toFixed(3)}-${Number(s.endSec || 0).toFixed(3)}:${s.wavPath || ''}`
+    )
+    .join('|');
+}
+
+router.put('/:id', async (req, res) => {
   const row = db.prepare('SELECT * FROM video_projects WHERE id = ?').get(req.params.id);
   if (!row) return res.status(404).json({ error: 'Không tìm thấy dự án video.' });
 
   const title = req.body?.title !== undefined ? String(req.body.title).trim() || row.title : row.title;
-  const rawScript =
+  let rawScript =
     req.body?.rawScript !== undefined ? String(req.body.rawScript) : row.raw_script;
 
   let existingSegments = [];
@@ -365,6 +375,19 @@ router.put('/:id', (req, res) => {
 
   nextSegments = hydrateSegmentsFromCache(nextSegments, nextConfig, row.locked_model_id);
 
+  // Keep rawScript synchronized with edited segment timestamps/text so "Nhập & Phân Tích Kịch Bản" never goes stale
+  if (Array.isArray(req.body?.segments) && req.body?.rawScript === undefined) {
+    rawScript = exportSegmentsToSrt(nextSegments);
+  }
+
+  const timingChanged =
+    segmentTimingKey(existingSegments) !== segmentTimingKey(nextSegments) ||
+    prevConfig.fitMode !== nextConfig.fitMode ||
+    Number(prevConfig.maxAutoSpeed || 1.45).toFixed(2) !==
+      Number(nextConfig.maxAutoSpeed || 1.45).toFixed(2) ||
+    JSON.stringify(prevConfig.freezeEffects || []) !==
+      JSON.stringify(nextConfig.freezeEffects || []);
+
   let nextStickers = [];
   try {
     nextStickers = JSON.parse(row.stickers_json || '[]');
@@ -418,6 +441,20 @@ router.put('/:id', (req, res) => {
     nowIso(),
     req.params.id
   );
+
+  // Re-assemble preview master-voice.mp3 & output.srt immediately when segment timing / freeze / fitMode changed
+  if (
+    timingChanged &&
+    row.status !== 'synthesizing' &&
+    row.status !== 'rendering' &&
+    nextSegments.some((s) => s.wavPath && fs.existsSync(s.wavPath))
+  ) {
+    try {
+      await syncMasterVoiceForProject(req.params.id);
+    } catch (err) {
+      console.error(`[VideoProject ${req.params.id}] syncMasterVoice error:`, err);
+    }
+  }
 
   emitProjectUpdate(req.params.id, { sourceClientId: req.get('x-client-id') || '' });
   if (title !== row.title || nextIsShared !== Number(row.is_shared || 0)) {

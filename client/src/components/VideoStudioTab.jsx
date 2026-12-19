@@ -614,7 +614,13 @@ export default function VideoStudioTab({ bootstrap }) {
       vid.muted = false;
       vid.volume = 1;
     }
-  }, [previewMode, config.originalVolume, config.voiceVolume, project?.id]);
+  }, [
+    previewMode,
+    config.originalVolume,
+    config.voiceVolume,
+    project?.id,
+    project?.masterVoiceVersion
+  ]);
 
   useEffect(() => {
     const vid = videoRef.current;
@@ -627,7 +633,24 @@ export default function VideoStudioTab({ bootstrap }) {
       aud.playbackRate = previewSpeed;
       aud.preservesPitch = true;
     }
-  }, [previewSpeed, previewMode, project?.id, project?.hasMasterVoiceMp3]);
+  }, [
+    previewSpeed,
+    previewMode,
+    project?.id,
+    project?.hasMasterVoiceMp3,
+    project?.masterVoiceVersion
+  ]);
+
+  // If master-voice.mp3 was rebuilt while playing, align the freshly mounted <audio> to current playhead
+  useEffect(() => {
+    if (!isVideoPlaying || previewMode !== 'sync' || !project?.masterVoiceVersion) return;
+    const aud = masterAudioRef.current;
+    if (!aud) return;
+    aud.volume = Math.max(0, Math.min(1, Number(config.voiceVolume ?? 1)));
+    aud.playbackRate = previewSpeed;
+    aud.currentTime = playheadRef.current;
+    aud.play().catch(() => {});
+  }, [project?.masterVoiceVersion]);
 
   function startTimelinePlayback() {
     const vid = videoRef.current;
@@ -989,6 +1012,13 @@ export default function VideoStudioTab({ bootstrap }) {
           );
         }
         setProject((prev) => mergeServerProject(prev, res.project));
+        if (
+          payload.segments &&
+          !('rawScript' in payload) &&
+          typeof res?.project?.rawScript === 'string'
+        ) {
+          setRawScript(res.project.rawScript);
+        }
       } catch (err) {
         if (seq === saveSeqRef.current) setErrorMsg(err.message);
       } finally {
@@ -1346,6 +1376,9 @@ export default function VideoStudioTab({ bootstrap }) {
       const saveRes = await api.updateVideoProject(project.id, savePayload);
       if (saveRes?.project) {
         setProject((prev) => mergeServerProject(prev, saveRes.project));
+        if (typeof saveRes.project.rawScript === 'string') {
+          setRawScript(saveRes.project.rawScript);
+        }
       }
 
       const synthRes = await api.synthesizeVideoProject(project.id, { onlySegmentId });
@@ -2447,7 +2480,7 @@ export default function VideoStudioTab({ bootstrap }) {
                         <video
                           key={
                             previewMode === 'final' && project.hasOutputMp4
-                              ? `final-${project.id}-${mediaVersionRef.current}`
+                              ? `final-${project.id}-${project.outputMp4Version || mediaVersionRef.current}`
                               : `src-${project.id}`
                           }
                           ref={videoRef}
@@ -2459,7 +2492,7 @@ export default function VideoStudioTab({ bootstrap }) {
                           onTimeUpdate={handleVideoTimeUpdate}
                           src={withAuthCode(
                             previewMode === 'final' && project.hasOutputMp4
-                              ? `/api/video-projects/${project.id}/output.mp4?v=${mediaVersionRef.current}`
+                              ? `/api/video-projects/${project.id}/output.mp4?v=${project.outputMp4Version || mediaVersionRef.current}`
                               : `/api/video-projects/${project.id}/source-video`
                           )}
                           className="w-full h-full block cursor-pointer"
@@ -2698,11 +2731,11 @@ export default function VideoStudioTab({ bootstrap }) {
                   {/* Hidden synchronized voiceover track during Timeline Preview */}
                   {previewMode === 'sync' && project.hasMasterVoiceMp3 && (
                     <audio
-                      key={`mvoice-${project.id}-${mediaVersionRef.current}`}
+                      key={`mvoice-${project.id}-${project.masterVoiceVersion || mediaVersionRef.current}`}
                       ref={masterAudioRef}
                       preload="auto"
                       src={withAuthCode(
-                        `/api/video-projects/${project.id}/master-voice.mp3?v=${mediaVersionRef.current}`
+                        `/api/video-projects/${project.id}/master-voice.mp3?v=${project.masterVoiceVersion || mediaVersionRef.current}`
                       )}
                     />
                   )}
@@ -3162,7 +3195,7 @@ export default function VideoStudioTab({ bootstrap }) {
                   {project.hasOutputMp4 && (
                     <a
                       href={withAuthCode(
-                        `/api/video-projects/${project.id}/output.mp4?download=1&v=${mediaVersionRef.current}`
+                        `/api/video-projects/${project.id}/output.mp4?download=1&v=${project.outputMp4Version || mediaVersionRef.current}`
                       )}
                       className="inline-flex items-center gap-1 bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-300 text-xs font-semibold px-2.5 py-1.5 rounded-lg transition"
                       title={project.outputSizeBytes ? `Dung lượng: ${formatBytes(project.outputSizeBytes)}` : 'Tải video thành phẩm'}
@@ -3174,7 +3207,7 @@ export default function VideoStudioTab({ bootstrap }) {
                   {project.hasMasterVoiceMp3 && (
                     <a
                       href={withAuthCode(
-                        `/api/video-projects/${project.id}/master-voice.mp3?download=1&v=${mediaVersionRef.current}`
+                        `/api/video-projects/${project.id}/master-voice.mp3?download=1&v=${project.masterVoiceVersion || mediaVersionRef.current}`
                       )}
                       className="inline-flex items-center gap-1 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs px-2 py-1.5 rounded-lg transition"
                       title="Tải riêng file âm thanh đã khớp mốc giờ"
