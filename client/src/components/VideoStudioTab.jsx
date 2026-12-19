@@ -327,6 +327,7 @@ export default function VideoStudioTab({ bootstrap }) {
   const [errorMsg, setErrorMsg] = useState('');
   const [layout, setLayout] = useState(loadStoredLayout);
   const [resizingAxis, setResizingAxis] = useState('');
+  const [timelineDrag, setTimelineDrag] = useState(null); // { kind, id, label, startSec, endSec }
 
   useEffect(() => {
     try {
@@ -397,6 +398,8 @@ export default function VideoStudioTab({ bootstrap }) {
   const segmentListRef = useRef(null);
   const segmentCardRefs = useRef(new Map());
   const timelineScrollRef = useRef(null);
+  const timelineGridRef = useRef(null);
+  const suppressTimelineClickRef = useRef(false);
   const sseRef = useRef(null);
   const saveTimerRef = useRef(null);
   const saveSeqRef = useRef(0);
@@ -1330,6 +1333,85 @@ export default function VideoStudioTab({ bootstrap }) {
     );
     setProject((prev) => ({ ...prev, stickers: nextStickers }));
     scheduleSaveProject({ stickers: nextStickers });
+  }
+
+  function startTimelineItemDrag(e, { kind, item, mode, totalDur, label }) {
+    if (e.button !== 0 || !item) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    const gridRect = timelineGridRef.current?.getBoundingClientRect();
+    const gridW = Math.max(1, gridRect?.width || 1);
+    const startX = e.clientX;
+    const origStart = Math.max(0, Number(item.startSec || 0));
+    const origEnd = Math.max(origStart + 0.2, Number(item.endSec || origStart + 1));
+    const origDur = origEnd - origStart;
+    const minDur = kind === 'segment' ? 0.3 : 0.2;
+    const maxDur = Math.max(minDur, Number(totalDur || origEnd));
+
+    let moved = false;
+    let latestStart = origStart;
+    let latestEnd = origEnd;
+
+    const prevCursor = document.body.style.cursor;
+    const prevSelect = document.body.style.userSelect;
+    document.body.style.cursor = mode === 'move' ? 'grabbing' : 'ew-resize';
+    document.body.style.userSelect = 'none';
+
+    const snap = (val, fine) => {
+      const step = fine ? 0.05 : 0.1;
+      return Number((Math.round(val / step) * step).toFixed(2));
+    };
+
+    const onMove = (ev) => {
+      const dx = ev.clientX - startX;
+      if (!moved && Math.abs(dx) < 3) return;
+      moved = true;
+      const dt = (dx / gridW) * maxDur;
+
+      if (mode === 'move') {
+        const clampedStart = Math.max(0, Math.min(maxDur - origDur, snap(origStart + dt, ev.shiftKey)));
+        latestStart = Number(clampedStart.toFixed(2));
+        latestEnd = Number((clampedStart + origDur).toFixed(2));
+      } else if (mode === 'start') {
+        latestStart = Math.max(0, Math.min(origEnd - minDur, snap(origStart + dt, ev.shiftKey)));
+        latestEnd = Number(origEnd.toFixed(2));
+      } else {
+        latestStart = Number(origStart.toFixed(2));
+        latestEnd = Math.min(maxDur, Math.max(origStart + minDur, snap(origEnd + dt, ev.shiftKey)));
+      }
+
+      setTimelineDrag({ kind, id: item.id, label, startSec: latestStart, endSec: latestEnd });
+    };
+
+    const onUp = () => {
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevSelect;
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      setTimelineDrag(null);
+
+      if (!moved) return;
+      suppressTimelineClickRef.current = true;
+      setTimeout(() => {
+        suppressTimelineClickRef.current = false;
+      }, 60);
+
+      if (Math.abs(latestStart - origStart) < 0.01 && Math.abs(latestEnd - origEnd) < 0.01) {
+        return;
+      }
+
+      if (kind === 'segment') {
+        setSelectedSegId(item.id);
+        updateSegmentField(item.id, { startSec: latestStart, endSec: latestEnd });
+      } else if (kind === 'sticker') {
+        setSelectedStickerId(item.id);
+        handleUpdateSticker(item.id, { startSec: latestStart, endSec: latestEnd });
+      }
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
   }
 
   function handleDuplicateSticker(stk) {
@@ -3259,6 +3341,15 @@ export default function VideoStudioTab({ bootstrap }) {
                           <span className="inline-flex items-center gap-1">
                             <span className="w-2 h-2 rounded-full bg-rose-500" /> Tràn khung
                           </span>
+                          {timelineDrag ? (
+                            <span className="px-2 py-0.5 rounded bg-indigo-500/20 border border-indigo-400/50 text-indigo-200 font-mono font-semibold">
+                              {timelineDrag.label}: {fmtTime(timelineDrag.startSec)} → {fmtTime(timelineDrag.endSec)} ({(timelineDrag.endSec - timelineDrag.startSec).toFixed(1)}s)
+                            </span>
+                          ) : (
+                            <span className="hidden lg:inline text-slate-500">
+                              • Kéo thân để dời giờ, kéo 2 mép để co/dãn
+                            </span>
+                          )}
                         </div>
                       </div>
 
@@ -3403,7 +3494,9 @@ export default function VideoStudioTab({ bootstrap }) {
 
                           {/* Right Timeline Grid & Tracks */}
                           <div
+                            ref={timelineGridRef}
                             onClick={(e) => {
+                              if (suppressTimelineClickRef.current) return;
                               const rect = e.currentTarget.getBoundingClientRect();
                               const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
                               const targetSec = ratio * dur;
@@ -3476,8 +3569,18 @@ export default function VideoStudioTab({ bootstrap }) {
                             {/* Track 2: Voiceover Segments (top: 52px, height: 42px) */}
                             <div className="absolute top-[52px] left-0 right-0 h-[42px] border-b border-slate-800/80">
                               {(project.segments || []).map((seg) => {
-                                const sStart = seg.hasAudio ? seg.effectiveStartSec : seg.startSec;
-                                const sEnd = seg.hasAudio ? seg.effectiveEndSec : seg.endSec;
+                                const isDragging =
+                                  timelineDrag?.kind === 'segment' && timelineDrag.id === seg.id;
+                                const sStart = isDragging
+                                  ? timelineDrag.startSec
+                                  : seg.hasAudio
+                                    ? seg.effectiveStartSec
+                                    : seg.startSec;
+                                const sEnd = isDragging
+                                  ? timelineDrag.endSec
+                                  : seg.hasAudio
+                                    ? seg.effectiveEndSec
+                                    : seg.endSec;
                                 const leftPct = Math.max(0, Math.min(99.5, (sStart / dur) * 100));
                                 const widthPct = Math.max(0.6, ((sEnd - sStart) / dur) * 100);
                                 const isSel = selectedSegId === seg.id;
@@ -3494,25 +3597,69 @@ export default function VideoStudioTab({ bootstrap }) {
                                 return (
                                   <div
                                     key={seg.id}
+                                    onPointerDown={(e) =>
+                                      startTimelineItemDrag(e, {
+                                        kind: 'segment',
+                                        item: seg,
+                                        mode: 'move',
+                                        totalDur: dur,
+                                        label: `Đoạn #${seg.index}`
+                                      })
+                                    }
                                     onClick={(e) => {
                                       e.stopPropagation();
+                                      if (suppressTimelineClickRef.current) return;
                                       selectAndFocusSegment(seg, {
                                         seek: true,
                                         scrollList: true,
                                         scrollTimeline: false
                                       });
                                     }}
-                                    title={`#${seg.index} (${fmtTime(sStart)} → ${fmtTime(sEnd)})${seg.hasAudio ? '' : ' [Chưa có giọng đọc]'}: ${seg.subtitleText}`}
+                                    title={`#${seg.index} (${fmtTime(sStart)} → ${fmtTime(sEnd)})${seg.hasAudio ? '' : ' [Chưa có giọng đọc]'} — Kéo thân để dời giờ, kéo mép trái/phải để đổi độ dài`}
                                     style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
-                                    className={`absolute top-[5px] bottom-[5px] rounded-md border ${
+                                    className={`group absolute top-[5px] bottom-[5px] rounded-md border ${
                                       seg.hasAudio ? '' : 'border-dashed opacity-75'
-                                    } px-2 flex items-center overflow-hidden text-[10px] font-semibold transition ${colorCls} ${
-                                      isSel ? 'ring-2 ring-white shadow-md z-10' : 'hover:brightness-110'
+                                    } px-2 flex items-center overflow-hidden text-[10px] font-semibold cursor-grab active:cursor-grabbing ${
+                                      isDragging ? 'transition-none z-20 ring-2 ring-indigo-300 shadow-lg' : 'transition'
+                                    } ${colorCls} ${
+                                      isSel && !isDragging ? 'ring-2 ring-white shadow-md z-10' : 'hover:brightness-110'
                                     }`}
                                   >
-                                    <span className="truncate">
+                                    <div
+                                      onPointerDown={(e) =>
+                                        startTimelineItemDrag(e, {
+                                          kind: 'segment',
+                                          item: seg,
+                                          mode: 'start',
+                                          totalDur: dur,
+                                          label: `Đoạn #${seg.index}`
+                                        })
+                                      }
+                                      onClick={(e) => e.stopPropagation()}
+                                      title="Kéo mép trái để chỉnh giờ bắt đầu"
+                                      className="absolute left-0 top-0 bottom-0 w-2 cursor-ew-resize flex items-center justify-center hover:bg-white/25"
+                                    >
+                                      <span className="w-0.5 h-3.5 rounded-full bg-white/0 group-hover:bg-white/80 transition" />
+                                    </div>
+                                    <span className="truncate pointer-events-none">
                                       #{seg.index} {seg.subtitleText}
                                     </span>
+                                    <div
+                                      onPointerDown={(e) =>
+                                        startTimelineItemDrag(e, {
+                                          kind: 'segment',
+                                          item: seg,
+                                          mode: 'end',
+                                          totalDur: dur,
+                                          label: `Đoạn #${seg.index}`
+                                        })
+                                      }
+                                      onClick={(e) => e.stopPropagation()}
+                                      title="Kéo mép phải để chỉnh giờ kết thúc"
+                                      className="absolute right-0 top-0 bottom-0 w-2 cursor-ew-resize flex items-center justify-center hover:bg-white/25"
+                                    >
+                                      <span className="w-0.5 h-3.5 rounded-full bg-white/0 group-hover:bg-white/80 transition" />
+                                    </div>
                                   </div>
                                 );
                               })}
@@ -3530,30 +3677,74 @@ export default function VideoStudioTab({ bootstrap }) {
                               ) : collapseStickerLanes ? (
                                 <div className="relative h-full">
                                   {(project.stickers || []).map((stk, origIdx) => {
-                                    const leftPct = Math.max(0, Math.min(99.5, (stk.startSec / dur) * 100));
-                                    const widthPct = Math.max(0.8, ((stk.endSec - stk.startSec) / dur) * 100);
+                                    const isDragging =
+                                      timelineDrag?.kind === 'sticker' && timelineDrag.id === stk.id;
+                                    const stStart = isDragging ? timelineDrag.startSec : stk.startSec;
+                                    const stEnd = isDragging ? timelineDrag.endSec : stk.endSec;
+                                    const leftPct = Math.max(0, Math.min(99.5, (stStart / dur) * 100));
+                                    const widthPct = Math.max(0.8, ((stEnd - stStart) / dur) * 100);
                                     const isSel = stk.id === selectedStickerId;
                                     const tpl = STICKER_CATALOG.find((t) => t.type === stk.type);
                                     return (
                                       <div
                                         key={stk.id}
+                                        onPointerDown={(e) =>
+                                          startTimelineItemDrag(e, {
+                                            kind: 'sticker',
+                                            item: stk,
+                                            mode: 'move',
+                                            totalDur: dur,
+                                            label: `Sticker #${origIdx + 1}`
+                                          })
+                                        }
                                         onClick={(e) => {
                                           e.stopPropagation();
+                                          if (suppressTimelineClickRef.current) return;
                                           setSelectedStickerId(stk.id);
                                           seekToSec(stk.startSec);
                                           if (previewMode === 'final') setPreviewMode('sync');
                                         }}
-                                        title={`Sticker #${origIdx + 1} (${fmtTime(stk.startSec)} → ${fmtTime(stk.endSec)}): ${stk.text || tpl?.label || stk.type}`}
+                                        title={`Sticker #${origIdx + 1} (${fmtTime(stStart)} → ${fmtTime(stEnd)}) — Kéo thân để dời giờ, kéo 2 mép để co/dãn`}
                                         style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
-                                        className={`absolute top-1 bottom-1 rounded bg-slate-800/85 border px-1.5 flex items-center gap-1 overflow-hidden text-[9px] text-slate-200 ${
-                                          isSel ? 'border-white ring-1 ring-white z-20' : 'border-slate-700/80 hover:border-slate-500'
+                                        className={`group absolute top-1 bottom-1 rounded bg-slate-800/85 border px-1.5 flex items-center gap-1 overflow-hidden text-[9px] text-slate-200 cursor-grab active:cursor-grabbing ${
+                                          isDragging
+                                            ? 'border-indigo-300 ring-1 ring-indigo-300 z-30 shadow-lg'
+                                            : isSel
+                                              ? 'border-white ring-1 ring-white z-20'
+                                              : 'border-slate-700/80 hover:border-slate-500'
                                         }`}
                                       >
+                                        <div
+                                          onPointerDown={(e) =>
+                                            startTimelineItemDrag(e, {
+                                              kind: 'sticker',
+                                              item: stk,
+                                              mode: 'start',
+                                              totalDur: dur,
+                                              label: `Sticker #${origIdx + 1}`
+                                            })
+                                          }
+                                          onClick={(e) => e.stopPropagation()}
+                                          className="absolute left-0 top-0 bottom-0 w-1.5 cursor-ew-resize hover:bg-white/25"
+                                        />
                                         <span
                                           style={{ backgroundColor: stk.color || '#f59e0b' }}
-                                          className="w-1.5 h-1.5 rounded-full shrink-0"
+                                          className="w-1.5 h-1.5 rounded-full shrink-0 pointer-events-none"
                                         />
-                                        <span className="truncate">{stk.text || tpl?.label || stk.type}</span>
+                                        <span className="truncate pointer-events-none">{stk.text || tpl?.label || stk.type}</span>
+                                        <div
+                                          onPointerDown={(e) =>
+                                            startTimelineItemDrag(e, {
+                                              kind: 'sticker',
+                                              item: stk,
+                                              mode: 'end',
+                                              totalDur: dur,
+                                              label: `Sticker #${origIdx + 1}`
+                                            })
+                                          }
+                                          onClick={(e) => e.stopPropagation()}
+                                          className="absolute right-0 top-0 bottom-0 w-1.5 cursor-ew-resize hover:bg-white/25"
+                                        />
                                       </div>
                                     );
                                   })}
@@ -3566,34 +3757,76 @@ export default function VideoStudioTab({ bootstrap }) {
                                     className="absolute left-0 right-0"
                                   >
                                     {lane.items.map(({ stk, origIdx }) => {
-                                      const leftPct = Math.max(0, Math.min(99.5, (stk.startSec / dur) * 100));
-                                      const widthPct = Math.max(0.8, ((stk.endSec - stk.startSec) / dur) * 100);
+                                      const isDragging =
+                                        timelineDrag?.kind === 'sticker' && timelineDrag.id === stk.id;
+                                      const stStart = isDragging ? timelineDrag.startSec : stk.startSec;
+                                      const stEnd = isDragging ? timelineDrag.endSec : stk.endSec;
+                                      const leftPct = Math.max(0, Math.min(99.5, (stStart / dur) * 100));
+                                      const widthPct = Math.max(0.8, ((stEnd - stStart) / dur) * 100);
                                       const isSel = stk.id === selectedStickerId;
                                       const tpl = STICKER_CATALOG.find((t) => t.type === stk.type);
                                       return (
                                         <div
                                           key={stk.id}
+                                          onPointerDown={(e) =>
+                                            startTimelineItemDrag(e, {
+                                              kind: 'sticker',
+                                              item: stk,
+                                              mode: 'move',
+                                              totalDur: dur,
+                                              label: `Sticker #${origIdx + 1}`
+                                            })
+                                          }
                                           onClick={(e) => {
                                             e.stopPropagation();
+                                            if (suppressTimelineClickRef.current) return;
                                             setSelectedStickerId(stk.id);
                                             seekToSec(stk.startSec);
                                             if (previewMode === 'final') setPreviewMode('sync');
                                           }}
-                                          title={`Sticker #${origIdx + 1} (${fmtTime(stk.startSec)} → ${fmtTime(stk.endSec)}): ${stk.text || tpl?.label || stk.type}`}
+                                          title={`Sticker #${origIdx + 1} (${fmtTime(stStart)} → ${fmtTime(stEnd)}) — Kéo thân để dời giờ, kéo 2 mép để co/dãn`}
                                           style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
-                                          className={`absolute top-0.5 bottom-0.5 rounded bg-slate-800/95 border px-1.5 flex items-center gap-1.5 overflow-hidden text-[9px] font-medium text-slate-200 transition ${
-                                            isSel
-                                              ? 'border-white bg-slate-700/95 ring-1 ring-white/80 z-10'
-                                              : 'border-slate-700 hover:border-slate-500 hover:bg-slate-800'
+                                          className={`group absolute top-0.5 bottom-0.5 rounded bg-slate-800/95 border px-1.5 flex items-center gap-1.5 overflow-hidden text-[9px] font-medium text-slate-200 cursor-grab active:cursor-grabbing ${
+                                            isDragging
+                                              ? 'border-indigo-300 bg-slate-700 ring-1 ring-indigo-300 z-20 shadow-lg transition-none'
+                                              : isSel
+                                                ? 'border-white bg-slate-700/95 ring-1 ring-white/80 z-10 transition'
+                                                : 'border-slate-700 hover:border-slate-500 hover:bg-slate-800 transition'
                                           }`}
                                         >
+                                          <div
+                                            onPointerDown={(e) =>
+                                              startTimelineItemDrag(e, {
+                                                kind: 'sticker',
+                                                item: stk,
+                                                mode: 'start',
+                                                totalDur: dur,
+                                                label: `Sticker #${origIdx + 1}`
+                                              })
+                                            }
+                                            onClick={(e) => e.stopPropagation()}
+                                            className="absolute left-0 top-0 bottom-0 w-1.5 cursor-ew-resize hover:bg-white/25"
+                                          />
                                           <span
                                             style={{ backgroundColor: stk.color || '#f59e0b' }}
-                                            className="w-1.5 h-1.5 rounded-full shrink-0"
+                                            className="w-1.5 h-1.5 rounded-full shrink-0 pointer-events-none"
                                           />
-                                          <span className="truncate">
+                                          <span className="truncate pointer-events-none">
                                             {stk.text || tpl?.label || stk.type}
                                           </span>
+                                          <div
+                                            onPointerDown={(e) =>
+                                              startTimelineItemDrag(e, {
+                                                kind: 'sticker',
+                                                item: stk,
+                                                mode: 'end',
+                                                totalDur: dur,
+                                                label: `Sticker #${origIdx + 1}`
+                                              })
+                                            }
+                                            onClick={(e) => e.stopPropagation()}
+                                            className="absolute right-0 top-0 bottom-0 w-1.5 cursor-ew-resize hover:bg-white/25"
+                                          />
                                         </div>
                                       );
                                     })}
