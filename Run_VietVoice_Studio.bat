@@ -29,18 +29,27 @@ if %errorlevel%==0 (
   )
 )
 
-rem Uu tien runtime portable neu co trong thu muc; neu khong se dung Node/Python/FFmpeg he thong
+rem Uu tien runtime portable neu co trong thu muc; neu khong se dung Node he thong hoac tu dong tai Node portable
 if exist "%~dp0runtime\node\node.exe" (
   set "NODE_EXE=%~dp0runtime\node\node.exe"
   set "PATH=%~dp0runtime\node;%PATH%"
 ) else (
   where node >nul 2>&1
   if errorlevel 1 (
-    echo [LOI] Khong tim thay Node.js! Hay giu nguyen thu muc "runtime" di kem hoac cai Node.js v22+.
-    pause
-    exit /b 1
+    echo [Setup] Chua co Node.js. Dang tu dong tai Node.js v22 portable vao thu muc "runtime\node"...
+    powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+      "$ProgressPreference='SilentlyContinue'; $ver='v22.14.0'; $zip=Join-Path $env:TEMP 'node-v22-win-x64.zip'; $ext=Join-Path $env:TEMP 'node-v22-ext'; $dest=Join-Path $PWD 'runtime\node'; New-Item -ItemType Directory -Force -Path (Join-Path $PWD 'runtime') | Out-Null; Invoke-WebRequest -Uri ('https://nodejs.org/dist/' + $ver + '/node-' + $ver + '-win-x64.zip') -OutFile $zip; if (Test-Path $ext) { Remove-Item -Recurse -Force $ext }; Expand-Archive -Path $zip -DestinationPath $ext -Force; $inner=Get-ChildItem -Path $ext -Directory | Select-Object -First 1; if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }; Move-Item -Path $inner.FullName -Destination $dest; Remove-Item -Force $zip; Remove-Item -Recurse -Force $ext"
+    if exist "%~dp0runtime\node\node.exe" (
+      set "NODE_EXE=%~dp0runtime\node\node.exe"
+      set "PATH=%~dp0runtime\node;%PATH%"
+    ) else (
+      echo [LOI] Tu dong tai Node.js that bai! Kiem tra mang hoac cai Node.js v22+.
+      pause
+      exit /b 1
+    )
+  ) else (
+    set "NODE_EXE=node"
   )
-  set "NODE_EXE=node"
 )
 
 if exist "%~dp0runtime\python\python.exe" (
