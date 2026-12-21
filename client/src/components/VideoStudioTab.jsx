@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -403,6 +403,7 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
   const segmentCardRefs = useRef(new Map());
   const timelineScrollRef = useRef(null);
   const timelineGridRef = useRef(null);
+  const pendingTimelineScrollRef = useRef(null);
   const suppressTimelineClickRef = useRef(false);
   const rawScriptFocusedRef = useRef(false);
   const editingSegIdRef = useRef(null);
@@ -2182,6 +2183,47 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
     return () => el.removeEventListener('wheel', onWheel);
   }, [project?.id, forceUploadStep]);
 
+  // Mouse wheel directly over the timeline zooms in/out anchored to the cursor position
+  useEffect(() => {
+    const el = timelineScrollRef.current;
+    if (!el) return;
+    const onWheel = (e) => {
+      if (e.shiftKey) return; // Hold Shift + wheel to scroll vertically/horizontally without zooming
+      if (Math.abs(e.deltaY) < Math.abs(e.deltaX)) return; // Preserve native trackpad horizontal swipe
+      if (e.deltaY === 0) return;
+
+      e.preventDefault();
+      const scrollRect = el.getBoundingClientRect();
+      const gridEl = timelineGridRef.current;
+      const trackAreaW = Math.max(100, el.clientWidth - 116);
+      const oldGridW = Math.max(trackAreaW, gridEl?.clientWidth || trackAreaW);
+      const cursorViewportX = Math.max(0, Math.min(trackAreaW, e.clientX - scrollRect.left - 116));
+      const frac = Math.max(0, Math.min(1, (el.scrollLeft + cursorViewportX) / oldGridW));
+
+      setTimelineZoom((prev) => {
+        const factor = e.deltaY < 0 ? 1.2 : 1 / 1.2;
+        let next = Math.round(prev * factor * 10) / 10;
+        if (next === prev) {
+          next = e.deltaY < 0 ? +(prev + 0.1).toFixed(1) : +(prev - 0.1).toFixed(1);
+        }
+        next = Math.max(1, Math.min(12, next));
+        if (next !== prev) {
+          pendingTimelineScrollRef.current = Math.max(0, frac * (trackAreaW * next) - cursorViewportX);
+        }
+        return next;
+      });
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [project?.id, forceUploadStep, editorToolTab, layout.showTools]);
+
+  useLayoutEffect(() => {
+    if (pendingTimelineScrollRef.current == null) return;
+    const el = timelineScrollRef.current;
+    if (el) el.scrollLeft = pendingTimelineScrollRef.current;
+    pendingTimelineScrollRef.current = null;
+  }, [timelineZoom]);
+
   function toggleViewportFullscreen() {
     if (document.fullscreenElement === viewportRef.current) {
       document.exitFullscreen?.().catch(() => {});
@@ -3910,18 +3952,21 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
                           </button>
                         )}
 
-                        <div className="flex items-center gap-2 bg-slate-900 border border-slate-800 rounded-lg px-2 py-0.5">
+                        <div
+                          className="flex items-center gap-2 bg-slate-900 border border-slate-800 rounded-lg px-2 py-0.5"
+                          title="Đưa chuột vào vùng Timeline và lăn chuột để zoom nhanh tại vị trí con trỏ (giữ Shift + lăn để cuộn)"
+                        >
                           <span className="text-[10px] text-slate-400">Zoom</span>
                           <input
                             type="range"
                             min="1"
-                            max="6"
-                            step="0.5"
+                            max="12"
+                            step="0.1"
                             value={timelineZoom}
                             onChange={(e) => setTimelineZoom(Number(e.target.value))}
                             className="w-24 accent-indigo-500"
                           />
-                          <span className="font-mono text-[10px] font-semibold text-indigo-300 w-7 text-right">
+                          <span className="font-mono text-[10px] font-semibold text-indigo-300 w-8 text-right">
                             {timelineZoom.toFixed(1)}x
                           </span>
                         </div>
