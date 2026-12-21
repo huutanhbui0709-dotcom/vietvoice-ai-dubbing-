@@ -2183,13 +2183,12 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
     return () => el.removeEventListener('wheel', onWheel);
   }, [project?.id, forceUploadStep]);
 
-  // Mouse wheel directly over the timeline zooms in/out anchored to the cursor position
+  // Ctrl + Mouse Wheel over the timeline zooms in/out anchored to the cursor position
   useEffect(() => {
     const el = timelineScrollRef.current;
     if (!el) return;
     const onWheel = (e) => {
-      if (e.shiftKey) return; // Hold Shift + wheel to scroll vertically/horizontally without zooming
-      if (Math.abs(e.deltaY) < Math.abs(e.deltaX)) return; // Preserve native trackpad horizontal swipe
+      if (!e.ctrlKey) return;
       if (e.deltaY === 0) return;
 
       e.preventDefault();
@@ -3954,7 +3953,7 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
 
                         <div
                           className="flex items-center gap-2 bg-slate-900 border border-slate-800 rounded-lg px-2 py-0.5"
-                          title="Đưa chuột vào vùng Timeline và lăn chuột để zoom nhanh tại vị trí con trỏ (giữ Shift + lăn để cuộn)"
+                          title="Đưa chuột vào vùng Timeline và giữ Ctrl + Lăn chuột để zoom nhanh tại vị trí con trỏ"
                         >
                           <span className="text-[10px] text-slate-400">Zoom</span>
                           <input
