@@ -10,7 +10,11 @@ const execFileAsync = promisify(execFile);
 const testDataDir = path.join(os.tmpdir(), `vietvoice-test-video-${Date.now()}`);
 process.env.DATA_DIR = testDataDir;
 
-const { CACHE_DIR, db } = await import('../server/services/db.js');
+const { CACHE_DIR, db, getSetting, setSetting } = await import('../server/services/db.js');
+const {
+  buildARecordResponse,
+  buildAaaaNodataResponse
+} = await import('../server/services/mdnsResponder.js');
 const {
   parseTimelineScriptHeuristic,
   parseTimelineScriptSmart
@@ -21,6 +25,7 @@ const {
   exportVideoProjectCapCutZip,
   getVideoProjectById,
   hydrateSegmentsFromCache,
+  listVideoProjects,
   mergeSynthesizedSegments,
   probeVideoMetadata,
   renderVideoProjectMp4,
@@ -664,5 +669,37 @@ with zipfile.ZipFile(sys.argv[1], 'r') as zf:
       new Map([['seg-a', { wavPath: '/tmp/a.wav', modelId: 'm', rawDurationSec: 7.0, spokenText: 'Đoạn A' }]])
     );
     assert.equal(tightRes.segments[0].endSec, 14.85);
+  });
+
+  it('returns RFC 6762 NSEC NODATA for mDNS AAAA queries, lean project summaries, and isolated settings cache', () => {
+    // 1. mDNS A & AAAA packets include NSEC (type 47) indicating only A exists
+    const aPkt = buildARecordResponse('vietvoice.local', '192.168.1.35', 120);
+    assert.ok(aPkt);
+    assert.equal(aPkt.readUInt16BE(2), 0x8400); // QR=1, AA=1
+    assert.equal(aPkt.readUInt16BE(6), 1); // ANCOUNT=1 (A)
+    assert.equal(aPkt.readUInt16BE(10), 1); // ARCOUNT=1 (NSEC)
+
+    const aaaaPkt = buildAaaaNodataResponse('vietvoice.local', '192.168.1.35', 120);
+    assert.ok(aaaaPkt);
+    assert.equal(aaaaPkt.readUInt16BE(2), 0x8400);
+    assert.equal(aaaaPkt.readUInt16BE(6), 1); // ANCOUNT=1 (NSEC)
+    assert.equal(aaaaPkt.readUInt16BE(10), 1); // ARCOUNT=1 (A)
+    assert.ok(aaaaPkt.includes(Buffer.from([0x00, 0x2f, 0x80, 0x01]))); // TYPE NSEC + IN|cache-flush
+    assert.ok(aaaaPkt.includes(Buffer.from([0x00, 0x01, 0x40]))); // Type bitmap: A only
+
+    // 2. listVideoProjects returns lightweight summaries without full segments/stickers/rawScript
+    const summaries = listVideoProjects({ limit: 10 });
+    assert.ok(summaries.length >= 1);
+    assert.equal(summaries[0].segments, undefined);
+    assert.equal(summaries[0].stickers, undefined);
+    assert.equal(summaries[0].rawScript, undefined);
+    assert.ok(typeof summaries[0].title === 'string');
+
+    // 3. In-memory settings cache stays coherent and resists caller mutation
+    setSetting('perf_test_obj', { flag: true, items: [1, 2] });
+    const first = getSetting('perf_test_obj');
+    first.items.push(999);
+    const second = getSetting('perf_test_obj');
+    assert.deepEqual(second, { flag: true, items: [1, 2] });
   });
 });

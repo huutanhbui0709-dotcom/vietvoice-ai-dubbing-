@@ -102,6 +102,7 @@ async function request(path, options = {}) {
 }
 
 export const api = {
+  initApp: () => request('/api/init'),
   authStatus: () => request('/api/auth/status'),
   verifyAuth: (code) => request('/api/auth/verify', { method: 'POST', body: JSON.stringify({ code }) }),
   memberMe: () => request('/api/member/me'),

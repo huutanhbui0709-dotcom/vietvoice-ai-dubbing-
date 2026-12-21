@@ -17,7 +17,14 @@ function scoreIpv4(ifaceName, addr) {
   return score;
 }
 
-export function getActiveLanIpv4List() {
+let cachedLanIpv4s = null;
+let cachedLanIpv4sAt = 0;
+
+export function getActiveLanIpv4List({ forceRefresh = false } = {}) {
+  const now = Date.now();
+  if (!forceRefresh && cachedLanIpv4s && now - cachedLanIpv4sAt < 5000) {
+    return cachedLanIpv4s;
+  }
   const ifaces = os.networkInterfaces();
   const candidates = [];
   for (const [name, entries] of Object.entries(ifaces)) {
@@ -38,6 +45,8 @@ export function getActiveLanIpv4List() {
     }
   }
   candidates.sort((a, b) => b.score - a.score);
+  cachedLanIpv4s = candidates;
+  cachedLanIpv4sAt = now;
   return candidates;
 }
 
@@ -109,7 +118,20 @@ function parseQuestions(msg) {
   return questions;
 }
 
-function buildARecordResponse(hostname, ipv4, ttlSec = 60) {
+function buildNsecOnlyARecord(hostname, ttlSec = 120) {
+  const nameBuf = encodeDnsName(hostname);
+  // RFC 6762 §6.1 / RFC 4034: Type Bit Map indicating ONLY Type 1 (A) exists (no AAAA)
+  const typeBitmap = Buffer.from([0x00, 0x01, 0x40]);
+  const rdata = Buffer.concat([nameBuf, typeBitmap]);
+  const meta = Buffer.alloc(10);
+  meta.writeUInt16BE(47, 0); // TYPE NSEC
+  meta.writeUInt16BE(0x8001, 2); // CLASS IN + cache-flush bit
+  meta.writeUInt32BE(ttlSec, 4);
+  meta.writeUInt16BE(rdata.length, 8);
+  return Buffer.concat([nameBuf, meta, rdata]);
+}
+
+export function buildARecordResponse(hostname, ipv4, ttlSec = 120) {
   const octets = ipv4.split('.').map((n) => Number(n));
   if (octets.length !== 4 || octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
     return null;
@@ -117,7 +139,8 @@ function buildARecordResponse(hostname, ipv4, ttlSec = 60) {
 
   const hdr = Buffer.alloc(12);
   hdr.writeUInt16BE(0x8400, 2); // QR=1 (response), AA=1 (authoritative)
-  hdr.writeUInt16BE(1, 6); // ANCOUNT=1
+  hdr.writeUInt16BE(1, 6); // ANCOUNT=1 (A record)
+  hdr.writeUInt16BE(1, 10); // ARCOUNT=1 (NSEC negative cache for AAAA)
 
   const nameBuf = encodeDnsName(hostname);
   const meta = Buffer.alloc(10);
@@ -126,7 +149,30 @@ function buildARecordResponse(hostname, ipv4, ttlSec = 60) {
   meta.writeUInt32BE(ttlSec, 4); // TTL seconds
   meta.writeUInt16BE(4, 8); // RDLENGTH = 4 bytes
 
-  return Buffer.concat([hdr, nameBuf, meta, Buffer.from(octets)]);
+  const nsecRec = buildNsecOnlyARecord(hostname, ttlSec);
+  return Buffer.concat([hdr, nameBuf, meta, Buffer.from(octets), nsecRec]);
+}
+
+export function buildAaaaNodataResponse(hostname, ipv4, ttlSec = 120) {
+  const hdr = Buffer.alloc(12);
+  hdr.writeUInt16BE(0x8400, 2); // QR=1, AA=1, RCODE=0 (NOERROR / NODATA)
+  hdr.writeUInt16BE(1, 6); // ANCOUNT=1 (NSEC proving only A exists, no AAAA)
+
+  const nsecRec = buildNsecOnlyARecord(hostname, ttlSec);
+  const octets = String(ipv4 || '')
+    .split('.')
+    .map((n) => Number(n));
+  if (octets.length === 4 && !octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    hdr.writeUInt16BE(1, 10); // ARCOUNT=1 (include A record right away)
+    const nameBuf = encodeDnsName(hostname);
+    const meta = Buffer.alloc(10);
+    meta.writeUInt16BE(1, 0);
+    meta.writeUInt16BE(0x8001, 2);
+    meta.writeUInt32BE(ttlSec, 4);
+    meta.writeUInt16BE(4, 8);
+    return Buffer.concat([hdr, nsecRec, nameBuf, meta, Buffer.from(octets)]);
+  }
+  return Buffer.concat([hdr, nsecRec]);
 }
 
 function pickBestIpForSender(senderIp, candidates) {
@@ -153,7 +199,7 @@ export function startMdnsResponder({ hostname = process.env.MDNS_HOST || 'vietvo
   const sock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
   let closed = false;
 
-  const announce = (ttlSec = 60) => {
+  const announce = (ttlSec = 120) => {
     if (closed) return;
     const ip = getPrimaryLanIpv4();
     if (!ip || ip === '127.0.0.1') return;
@@ -173,14 +219,20 @@ export function startMdnsResponder({ hostname = process.env.MDNS_HOST || 'vietvo
     const questions = parseQuestions(msg);
     if (questions.length === 0) return;
 
-    const match = questions.find(
+    const matchA = questions.find(
       (q) => q.name === fqdn && (q.qtype === 1 || q.qtype === 255) && (q.qclass === 1 || q.qclass === 255)
     );
+    const matchAAAA = !matchA
+      ? questions.find((q) => q.name === fqdn && q.qtype === 28 && (q.qclass === 1 || q.qclass === 255))
+      : null;
+    const match = matchA || matchAAAA;
     if (!match) return;
 
     const candidates = getActiveLanIpv4List();
     const replyIp = pickBestIpForSender(rinfo?.address, candidates);
-    const pkt = buildARecordResponse(fqdn, replyIp, 60);
+    const pkt = matchA
+      ? buildARecordResponse(fqdn, replyIp, 120)
+      : buildAaaaNodataResponse(fqdn, replyIp, 120);
     if (!pkt) return;
 
     try {
@@ -193,7 +245,7 @@ export function startMdnsResponder({ hostname = process.env.MDNS_HOST || 'vietvo
   });
 
   sock.bind(MDNS_PORT, () => {
-    const candidates = getActiveLanIpv4List();
+    const candidates = getActiveLanIpv4List({ forceRefresh: true });
     const joined = new Set();
     for (const c of candidates) {
       if (joined.has(c.address)) continue;
@@ -213,11 +265,11 @@ export function startMdnsResponder({ hostname = process.env.MDNS_HOST || 'vietvo
     } catch {}
 
     // Initial unsolicited announcements per RFC 6762
-    announce(60);
-    setTimeout(() => announce(60), 1000);
+    announce(120);
+    setTimeout(() => announce(120), 1000);
   });
 
-  const periodic = setInterval(() => announce(60), 45000);
+  const periodic = setInterval(() => announce(120), 60000);
   periodic.unref?.();
 
   const close = () => {

@@ -106,6 +106,48 @@ router.post('/auth/verify', (req, res) => {
   return res.status(401).json({ ok: false, error: 'Mã truy cập nội bộ không đúng.' });
 });
 
+function buildBootstrapPayload() {
+  const keys = getApiKeys({ includeRaw: false });
+  const enabledKeysCount = keys.filter((k) => k.enabled).length;
+  const models = getModelHealthSnapshot();
+
+  return {
+    voices: VOICES,
+    styles: STYLE_PRESETS,
+    routingStrategy: getSetting('routing_strategy', 'auto'),
+    models,
+    keysCount: keys.length,
+    enabledKeysCount,
+    discoveredModels: getSetting('discovered_models', {
+      geminiTts: [],
+      geminiText: [],
+      cloudVoices: [],
+      lastProbedAt: null
+    })
+  };
+}
+
+// Single-roundtrip startup endpoint combining auth/status + member/me + bootstrap
+router.get('/init', (req, res) => {
+  const expected = getEffectiveAccessCode();
+  const provided =
+    req.headers['x-team-code'] ||
+    (typeof req.query.code === 'string' ? req.query.code : '');
+  const authenticated = !expected || provided === expected;
+  if (!authenticated) {
+    return res.json({
+      auth: { required: true, authenticated: false },
+      member: null,
+      bootstrap: null
+    });
+  }
+  return res.json({
+    auth: { required: Boolean(expected), authenticated: true },
+    member: getRequestMember(req),
+    bootstrap: buildBootstrapPayload()
+  });
+});
+
 // All endpoints below require team access if configured
 router.use(requireTeamAccess);
 
@@ -127,24 +169,7 @@ router.post('/member/login', (req, res) => {
 });
 
 router.get('/bootstrap', (_req, res) => {
-  const keys = getApiKeys({ includeRaw: false });
-  const enabledKeysCount = keys.filter((k) => k.enabled).length;
-  const models = getModelHealthSnapshot();
-
-  res.json({
-    voices: VOICES,
-    styles: STYLE_PRESETS,
-    routingStrategy: getSetting('routing_strategy', 'auto'),
-    models,
-    keysCount: keys.length,
-    enabledKeysCount,
-    discoveredModels: getSetting('discovered_models', {
-      geminiTts: [],
-      geminiText: [],
-      cloudVoices: [],
-      lastProbedAt: null
-    })
-  });
+  res.json(buildBootstrapPayload());
 });
 
 router.post('/upload-text', upload.single('file'), async (req, res) => {
@@ -331,6 +356,7 @@ router.get('/jobs/events', (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders?.();
 
   res.write(`data: ${JSON.stringify({ type: 'connected', at: Date.now() })}\n\n`);
@@ -363,6 +389,7 @@ router.get('/jobs/:jobId/stream', (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders?.();
 
   const send = (payload) => {
@@ -404,6 +431,9 @@ router.get('/jobs/:jobId/mp3', (req, res) => {
 
   const download = req.query.download === '1';
   res.setHeader('Content-Type', 'audio/mpeg');
+  if (!download) {
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+  }
   if (download) {
     res.setHeader(
       'Content-Disposition',

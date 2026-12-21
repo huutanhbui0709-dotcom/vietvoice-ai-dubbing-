@@ -580,31 +580,43 @@ export function getJobById(jobId) {
   return formatJobRow(row);
 }
 
+const SUMMARY_JOB_COLS = `
+  id, workspace_id, is_shared, title, created_by, status, progress,
+  total_chunks, completed_chunks, cache_hits, voice_id, style_id, speed,
+  pause_ms, paragraph_pause_ms, bitrate, normalize_audio, routing_strategy,
+  raw_text, normalized_text, model_used, output_mp3, duration_sec,
+  file_size_bytes, char_count, error_message, created_at, updated_at
+`;
+
 export function listJobs({ search = '', limit = 40, workspaceId = '' } = {}) {
   const q = `%${search.trim()}%`;
   if (workspaceId) {
     if (search.trim()) {
       const rows = db
         .prepare(
-          'SELECT * FROM jobs WHERE (workspace_id = ? OR is_shared = 1) AND (title LIKE ? OR raw_text LIKE ? OR created_by LIKE ?) ORDER BY created_at DESC LIMIT ?'
+          `SELECT ${SUMMARY_JOB_COLS} FROM jobs WHERE (workspace_id = ? OR is_shared = 1) AND (title LIKE ? OR raw_text LIKE ? OR created_by LIKE ?) ORDER BY created_at DESC LIMIT ?`
         )
         .all(workspaceId, q, q, q, limit);
       return rows.map(formatJobRow);
     }
     const rows = db
-      .prepare('SELECT * FROM jobs WHERE (workspace_id = ? OR is_shared = 1) ORDER BY created_at DESC LIMIT ?')
+      .prepare(
+        `SELECT ${SUMMARY_JOB_COLS} FROM jobs WHERE (workspace_id = ? OR is_shared = 1) ORDER BY created_at DESC LIMIT ?`
+      )
       .all(workspaceId, limit);
     return rows.map(formatJobRow);
   }
   if (search.trim()) {
     const rows = db
       .prepare(
-        'SELECT * FROM jobs WHERE title LIKE ? OR raw_text LIKE ? OR created_by LIKE ? ORDER BY created_at DESC LIMIT ?'
+        `SELECT ${SUMMARY_JOB_COLS} FROM jobs WHERE title LIKE ? OR raw_text LIKE ? OR created_by LIKE ? ORDER BY created_at DESC LIMIT ?`
       )
       .all(q, q, q, limit);
     return rows.map(formatJobRow);
   }
-  const rows = db.prepare('SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?').all(limit);
+  const rows = db
+    .prepare(`SELECT ${SUMMARY_JOB_COLS} FROM jobs ORDER BY created_at DESC LIMIT ?`)
+    .all(limit);
   return rows.map(formatJobRow);
 }
 

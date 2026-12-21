@@ -35,6 +35,7 @@ export default function App() {
   const [member, setMember] = useState(null);
   const [switchAccountOpen, setSwitchAccountOpen] = useState(false);
   const [activeTab, setActiveTab] = useState('studio');
+  const [videoTabMounted, setVideoTabMounted] = useState(false);
   const [bootstrap, setBootstrap] = useState(null);
   const [loadedDraft, setLoadedDraft] = useState(null);
   const [historyRefresh, setHistoryRefresh] = useState(0);
@@ -58,15 +59,27 @@ export default function App() {
   useEffect(() => {
     async function init() {
       try {
-        const auth = await api.authStatus();
-        if (!auth.required || auth.authenticated) {
+        const res = await api.initApp();
+        if (!res?.auth?.required || res?.auth?.authenticated) {
           setAuthenticated(true);
-          await loadBootstrap();
+          if (res?.bootstrap) setBootstrap(res.bootstrap);
+          if (res?.member !== undefined) setMember(res.member);
         } else {
           setAuthenticated(false);
         }
       } catch {
-        setAuthenticated(true);
+        // Fallback for older servers without /api/init
+        try {
+          const auth = await api.authStatus();
+          if (!auth.required || auth.authenticated) {
+            setAuthenticated(true);
+            await loadBootstrap();
+          } else {
+            setAuthenticated(false);
+          }
+        } catch {
+          setAuthenticated(true);
+        }
       } finally {
         setAuthChecked(true);
       }
@@ -143,7 +156,10 @@ export default function App() {
                 <button
                   key={t.id}
                   type="button"
-                  onClick={() => setActiveTab(t.id)}
+                  onClick={() => {
+                    if (t.id === 'video') setVideoTabMounted(true);
+                    setActiveTab(t.id);
+                  }}
                   className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition ${
                     active
                       ? 'bg-indigo-600 text-white shadow'
@@ -214,16 +230,19 @@ export default function App() {
           />
         </div>
 
-        <div
-          className={
-            activeTab === 'video' ? 'xl:flex-1 xl:min-h-0 xl:flex xl:flex-col' : 'hidden'
-          }
-        >
-          <VideoStudioTab
-            key={`video-${member.id}`}
-            bootstrap={bootstrap}
-          />
-        </div>
+        {videoTabMounted && (
+          <div
+            className={
+              activeTab === 'video' ? 'xl:flex-1 xl:min-h-0 xl:flex xl:flex-col' : 'hidden'
+            }
+          >
+            <VideoStudioTab
+              key={`video-${member.id}`}
+              bootstrap={bootstrap}
+              isActive={activeTab === 'video'}
+            />
+          </div>
+        )}
 
         {activeTab === 'history' && (
           <HistoryTab

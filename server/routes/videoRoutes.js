@@ -87,10 +87,19 @@ router.get('/', (req, res) => {
   });
 });
 
+function setMediaCacheHeaders(req, res) {
+  if (req.query.v && req.query.download !== '1') {
+    res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
+  } else {
+    res.setHeader('Cache-Control', 'no-cache');
+  }
+}
+
 router.get('/events', (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders?.();
 
   res.write(`data: ${JSON.stringify({ type: 'connected', at: Date.now() })}\n\n`);
@@ -261,11 +270,15 @@ router.post('/:id/replace-video', diskUpload.single('video'), async (req, res) =
     );
 
     scheduleFileCleanup(oldFiles);
-    emitProjectUpdate(req.params.id, { sourceClientId: req.get('x-client-id') || '' });
+    const updatedProject = getVideoProjectById(req.params.id);
+    emitProjectUpdate(req.params.id, {
+      sourceClientId: req.get('x-client-id') || '',
+      project: updatedProject
+    });
     emitVideoListChanged(req.params.id);
 
     res.json({
-      project: withProjectManage(getVideoProjectById(req.params.id), req),
+      project: withProjectManage(updatedProject, req),
       previousDurationSec: prevDur
     });
   } catch (err) {
@@ -299,8 +312,12 @@ router.post('/:id/upload-bgm', diskUpload.single('bgm'), (req, res) => {
     UPDATE video_projects SET bgm_path = ?, bgm_name = ?, updated_at = ? WHERE id = ?
   `).run(req.file.path, decodeMulterFilename(req.file.originalname), nowIso(), req.params.id);
 
-  emitProjectUpdate(req.params.id, { sourceClientId: req.get('x-client-id') || '' });
-  res.json({ project: withProjectManage(getVideoProjectById(req.params.id), req) });
+  const updatedProject = getVideoProjectById(req.params.id);
+  emitProjectUpdate(req.params.id, {
+    sourceClientId: req.get('x-client-id') || '',
+    project: updatedProject
+  });
+  res.json({ project: withProjectManage(updatedProject, req) });
 });
 
 router.delete('/:id/bgm', (req, res) => {
@@ -313,8 +330,12 @@ router.delete('/:id/bgm', (req, res) => {
     nowIso(),
     req.params.id
   );
-  emitProjectUpdate(req.params.id, { sourceClientId: req.get('x-client-id') || '' });
-  res.json({ project: withProjectManage(getVideoProjectById(req.params.id), req) });
+  const updatedProject = getVideoProjectById(req.params.id);
+  emitProjectUpdate(req.params.id, {
+    sourceClientId: req.get('x-client-id') || '',
+    project: updatedProject
+  });
+  res.json({ project: withProjectManage(updatedProject, req) });
 });
 
 router.post('/:id/parse-script', async (req, res) => {
@@ -381,9 +402,13 @@ router.post('/:id/parse-script', async (req, res) => {
       req.params.id
     );
 
-    emitProjectUpdate(req.params.id, { sourceClientId: req.get('x-client-id') || '' });
+    const parsedProject = getVideoProjectById(req.params.id);
+    emitProjectUpdate(req.params.id, {
+      sourceClientId: req.get('x-client-id') || '',
+      project: parsedProject
+    });
     res.json({
-      project: withProjectManage(getVideoProjectById(req.params.id), req),
+      project: withProjectManage(parsedProject, req),
       parseInfo: {
         count: parsed.segments.length,
         detectedFormat: parsed.detectedFormat,
@@ -561,7 +586,11 @@ router.put('/:id', async (req, res) => {
     row.status !== 'rendering' &&
     (nextSegments.some((s) => s.wavPath && fs.existsSync(s.wavPath)) || Boolean(row.master_voice_mp3));
 
-  emitProjectUpdate(req.params.id, { sourceClientId: req.get('x-client-id') || '' });
+  const savedProject = getVideoProjectById(req.params.id);
+  emitProjectUpdate(req.params.id, {
+    sourceClientId: req.get('x-client-id') || '',
+    project: savedProject
+  });
   if (title !== row.title || nextIsShared !== Number(row.is_shared || 0)) {
     emitVideoListChanged(req.params.id);
   }
@@ -576,7 +605,7 @@ router.put('/:id', async (req, res) => {
   }
 
   res.json({
-    project: withProjectManage(getVideoProjectById(req.params.id), req),
+    project: withProjectManage(savedProject, req),
     syncingAudio: willSyncAudio
   });
 });
@@ -638,12 +667,17 @@ router.post('/:id/render', (req, res) => {
 
 router.get('/:id/stream', (req, res) => {
   const projectId = req.params.id;
-  const current = getVideoProjectById(projectId);
+  const skipInitial = req.query.skipInitial === '1';
+  const clientId = String(req.query.clientId || '').trim();
+  const current = skipInitial
+    ? db.prepare('SELECT id FROM video_projects WHERE id = ?').get(projectId)
+    : getVideoProjectById(projectId);
   if (!current) return res.status(404).json({ error: 'Không tìm thấy dự án video.' });
 
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders?.();
 
   const send = (payload) => {
@@ -651,9 +685,16 @@ router.get('/:id/stream', (req, res) => {
     res.write(`data: ${JSON.stringify(out)}\n\n`);
   };
 
-  send(current);
+  if (!skipInitial) {
+    send(current);
+  } else {
+    res.write(': connected\n\n');
+  }
 
   const listener = (updated) => {
+    if (clientId && updated?._sourceClientId && updated._sourceClientId === clientId) {
+      return;
+    }
     send(updated);
     if (updated?._deleted) {
       cleanup();
@@ -681,6 +722,7 @@ router.get('/:id/source-video', (req, res) => {
   if (!row || !row.source_video_path || !fs.existsSync(row.source_video_path)) {
     return res.status(404).json({ error: 'Không tìm thấy file video gốc.' });
   }
+  setMediaCacheHeaders(req, res);
   res.sendFile(path.resolve(row.source_video_path));
 });
 
@@ -692,7 +734,7 @@ router.get('/:id/master-voice.mp3', (req, res) => {
     return res.status(404).json({ error: 'Chưa có file âm thanh lồng tiếng tổng hợp.' });
   }
   res.setHeader('Content-Type', 'audio/mpeg');
-  res.setHeader('Cache-Control', 'no-store');
+  setMediaCacheHeaders(req, res);
   if (req.query.download === '1') {
     res.setHeader(
       'Content-Disposition',
@@ -707,20 +749,27 @@ router.get('/:id/segments/:segId/audio', (req, res) => {
     .prepare('SELECT segments_json, editor_config_json, locked_model_id FROM video_projects WHERE id = ?')
     .get(req.params.id);
   if (!row) return res.status(404).json({ error: 'Không tìm thấy dự án.' });
-  let editorConfig = { ...DEFAULT_EDITOR_CONFIG };
+  let rawSegs = [];
   try {
-    editorConfig = { ...DEFAULT_EDITOR_CONFIG, ...JSON.parse(row.editor_config_json || '{}') };
+    rawSegs = JSON.parse(row.segments_json || '[]');
   } catch {}
-  const segs = hydrateSegmentsFromCache(
-    JSON.parse(row.segments_json || '[]'),
-    editorConfig,
-    row.locked_model_id
-  );
-  const seg = segs.find((s) => s.id === req.params.segId);
+  const target = rawSegs.find((s) => s.id === req.params.segId);
+  if (!target) {
+    return res.status(404).json({ error: 'Đoạn này chưa tạo âm thanh.' });
+  }
+  let seg = target;
+  if (!seg.wavPath || !fs.existsSync(seg.wavPath)) {
+    let editorConfig = { ...DEFAULT_EDITOR_CONFIG };
+    try {
+      editorConfig = { ...DEFAULT_EDITOR_CONFIG, ...JSON.parse(row.editor_config_json || '{}') };
+    } catch {}
+    seg = hydrateSegmentsFromCache([target], editorConfig, row.locked_model_id)[0] || target;
+  }
   if (!seg || !seg.wavPath || !fs.existsSync(seg.wavPath)) {
     return res.status(404).json({ error: 'Đoạn này chưa tạo âm thanh.' });
   }
   res.setHeader('Content-Type', 'audio/wav');
+  setMediaCacheHeaders(req, res);
   res.sendFile(path.resolve(seg.wavPath));
 });
 
@@ -732,6 +781,7 @@ router.get('/:id/output.mp4', (req, res) => {
     return res.status(404).json({ error: 'Video thành phẩm chưa được xuất.' });
   }
   res.setHeader('Content-Type', 'video/mp4');
+  setMediaCacheHeaders(req, res);
   if (req.query.download === '1') {
     res.setHeader(
       'Content-Disposition',

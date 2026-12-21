@@ -399,7 +399,8 @@ export async function assembleMasterVoiceTrack({
   projectId,
   scheduledSegments,
   totalDurationSec,
-  trimTrailingSilence = false
+  trimTrailingSilence = false,
+  previewOnly = false
 }) {
   const readySegs = scheduledSegments.filter((s) => s.wavPath && fs.existsSync(s.wavPath));
   if (readySegs.length === 0) {
@@ -452,23 +453,47 @@ export async function assembleMasterVoiceTrack({
   await fs.promises.writeFile(rawMasterWav, createWavBufferFromPcm(outPcm, SAMPLE_RATE));
 
   try {
+    if (previewOnly) {
+      // Single-pass preview MP3: skips writing/reading unused 44.1kHz WAV (~2.5x faster on HDD)
+      await runFfmpegArgs([
+        '-i',
+        rawMasterWav,
+        '-af',
+        'loudnorm=I=-16:TP=-1.5:LRA=11',
+        '-ar',
+        '24000',
+        '-ac',
+        '1',
+        '-c:a',
+        'libmp3lame',
+        '-b:a',
+        '128k',
+        normMasterMp3
+      ]);
+      return { masterWavPath: '', masterMp3Path: normMasterMp3, version: verTs };
+    }
+
+    // Single-pass dual output for MP4 rendering (1 FFmpeg process instead of 2)
     await runFfmpegArgs([
       '-i',
       rawMasterWav,
-      '-af',
-      'loudnorm=I=-16:TP=-1.5:LRA=11',
+      '-filter_complex',
+      'loudnorm=I=-16:TP=-1.5:LRA=11,asplit=2[w][m]',
+      '-map',
+      '[w]',
       '-ar',
       '44100',
       '-ac',
       '1',
       '-c:a',
       'pcm_s16le',
-      normMasterWav
-    ]);
-
-    await runFfmpegArgs([
-      '-i',
       normMasterWav,
+      '-map',
+      '[m]',
+      '-ar',
+      '44100',
+      '-ac',
+      '1',
       '-c:a',
       'libmp3lame',
       '-b:a',
@@ -548,7 +573,8 @@ export async function syncMasterVoiceForProject(projectId) {
           projectId,
           scheduledSegments: scheduled,
           totalDurationSec: totalTimelineDur,
-          trimTrailingSilence: true
+          trimTrailingSilence: true,
+          previewOnly: true
         });
 
         const srtPath = path.join(OUTPUTS_DIR, `vid_${projectId}.srt`);
@@ -705,8 +731,9 @@ function isPermanentModelFailure(err) {
   );
 }
 
-export function emitProjectUpdate(projectId, { sourceClientId = '' } = {}) {
-  const proj = getVideoProjectById(projectId);
+export function emitProjectUpdate(projectId, { sourceClientId = '', project = null } = {}) {
+  if (videoEvents.listenerCount(`video:${projectId}`) === 0) return;
+  const proj = project || getVideoProjectById(projectId);
   if (proj) {
     videoEvents.emit(`video:${projectId}`, {
       ...proj,
@@ -1970,19 +1997,49 @@ export function getVideoProjectById(id) {
   return formatVideoProjectRow(row);
 }
 
+function formatVideoProjectSummaryRow(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    workspaceId: row.workspace_id || '',
+    isShared: Boolean(row.is_shared),
+    title: row.title,
+    createdBy: row.created_by,
+    status: row.status,
+    progress: row.progress,
+    stageMessage: row.stage_message,
+    sourceVideoName: row.source_video_name,
+    videoDurationSec: row.video_duration_sec,
+    videoWidth: row.video_width,
+    videoHeight: row.video_height,
+    videoFps: row.video_fps,
+    hasAudio: Boolean(row.has_audio),
+    hasOutputMp4: Boolean(row.output_mp4),
+    outputSizeBytes: row.output_size_bytes,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at
+  };
+}
+
+const SUMMARY_VIDEO_COLS = `
+  id, workspace_id, is_shared, title, created_by, status, progress, stage_message,
+  source_video_name, video_duration_sec, video_width, video_height, video_fps,
+  has_audio, output_mp4, output_size_bytes, created_at, updated_at
+`;
+
 export function listVideoProjects({ workspaceId = '', limit = 25 } = {}) {
   if (workspaceId) {
     const rows = db
       .prepare(
-        'SELECT * FROM video_projects WHERE (workspace_id = ? OR is_shared = 1) ORDER BY updated_at DESC LIMIT ?'
+        `SELECT ${SUMMARY_VIDEO_COLS} FROM video_projects WHERE (workspace_id = ? OR is_shared = 1) ORDER BY updated_at DESC LIMIT ?`
       )
       .all(workspaceId, limit);
-    return rows.map(formatVideoProjectRow);
+    return rows.map(formatVideoProjectSummaryRow);
   }
   const rows = db
-    .prepare('SELECT * FROM video_projects ORDER BY updated_at DESC LIMIT ?')
+    .prepare(`SELECT ${SUMMARY_VIDEO_COLS} FROM video_projects ORDER BY updated_at DESC LIMIT ?`)
     .all(limit);
-  return rows.map(formatVideoProjectRow);
+  return rows.map(formatVideoProjectSummaryRow);
 }
 
 export function deleteVideoProject(id) {

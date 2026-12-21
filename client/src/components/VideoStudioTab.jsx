@@ -289,7 +289,7 @@ function computeLiveZoomTransform(zoomEffects, timeSec) {
   };
 }
 
-export default function VideoStudioTab({ bootstrap }) {
+export default function VideoStudioTab({ bootstrap, isActive = true }) {
   const [projectsList, setProjectsList] = useState([]);
   const [project, setProject] = useState(null);
   const [rawScript, setRawScript] = useState(
@@ -477,10 +477,11 @@ export default function VideoStudioTab({ bootstrap }) {
   }, []);
 
   const attachSse = useCallback(
-    (projectId) => {
+    (projectId, { skipInitial = true } = {}) => {
       sseRef.current?.close();
       if (!projectId) return;
-      const es = new EventSource(withAuthCode(`/api/video-projects/${projectId}/stream`));
+      const qs = `clientId=${encodeURIComponent(CLIENT_TAB_ID)}${skipInitial ? '&skipInitial=1' : ''}`;
+      const es = new EventSource(withAuthCode(`/api/video-projects/${projectId}/stream?${qs}`));
       sseRef.current = es;
 
       es.onmessage = (evt) => {
@@ -576,20 +577,28 @@ export default function VideoStudioTab({ bootstrap }) {
     [refreshProjectsList]
   );
 
+  const wasActiveRef = useRef(isActive);
+
   useEffect(() => {
     projectIdRef.current = project?.id || '';
     prevProjectStatusRef.current = project?.status || '';
-    if (project?.id) {
-      attachSse(project.id);
+    const returningToTab = isActive && !wasActiveRef.current;
+    wasActiveRef.current = isActive;
+
+    if (isActive && project?.id) {
+      attachSse(project.id, { skipInitial: !returningToTab });
     } else {
       sseRef.current?.close();
+      sseRef.current = null;
     }
     return () => {
       sseRef.current?.close();
+      sseRef.current = null;
     };
-  }, [project?.id, attachSse]);
+  }, [project?.id, isActive, attachSse]);
 
   useEffect(() => {
+    if (!isActive) return;
     const listEs = new EventSource(withAuthCode('/api/video-projects/events'));
     listEs.onmessage = async (evt) => {
       try {
@@ -604,30 +613,40 @@ export default function VideoStudioTab({ bootstrap }) {
       } catch {}
     };
     return () => listEs.close();
-  }, [refreshProjectsList]);
+  }, [isActive, refreshProjectsList]);
 
-  // Initial load & restore last active project
+  // Initial load & restore last active project in parallel when storedId exists
   useEffect(() => {
     let cancelled = false;
     async function init() {
-      const list = await refreshProjectsList();
-      if (cancelled) return;
       const storedId = localStorage.getItem(ACTIVE_VIDEO_PROJECT_KEY);
-      const targetId =
-        storedId && list.some((p) => p.id === storedId) ? storedId : list[0]?.id || null;
-      if (targetId) {
-        try {
-          const res = await api.getVideoProject(targetId);
-          if (cancelled || !res.project) return;
-          setProject(res.project);
-          if (res.project.rawScript) {
-            setRawScript(res.project.rawScript);
-            if ((res.project.segments || []).length > 0) setShowScriptBox(false);
-          }
-          if (res.project.hasOutputMp4 && res.project.status === 'completed') {
-            setPreviewMode('final');
-          }
-        } catch {}
+      const [list, prefetched] = await Promise.all([
+        refreshProjectsList(),
+        storedId ? api.getVideoProject(storedId).catch(() => null) : Promise.resolve(null)
+      ]);
+      if (cancelled) return;
+
+      let loadedProject = null;
+      if (prefetched?.project && list.some((p) => p.id === prefetched.project.id)) {
+        loadedProject = prefetched.project;
+      } else {
+        const fallbackId = list[0]?.id || null;
+        if (fallbackId) {
+          try {
+            const res = await api.getVideoProject(fallbackId);
+            loadedProject = res?.project || null;
+          } catch {}
+        }
+      }
+
+      if (cancelled || !loadedProject) return;
+      setProject(loadedProject);
+      if (loadedProject.rawScript) {
+        setRawScript(loadedProject.rawScript);
+        if ((loadedProject.segments || []).length > 0) setShowScriptBox(false);
+      }
+      if (loadedProject.hasOutputMp4 && loadedProject.status === 'completed') {
+        setPreviewMode('final');
       }
     }
     init();
@@ -1165,7 +1184,7 @@ export default function VideoStudioTab({ bootstrap }) {
     if (immediate) {
       runSave();
     } else {
-      saveTimerRef.current = setTimeout(runSave, 450);
+      saveTimerRef.current = setTimeout(runSave, 250);
     }
   }
 
@@ -1916,8 +1935,11 @@ export default function VideoStudioTab({ bootstrap }) {
       return;
     }
     setPlayingSegId(seg.id);
+    const segVer = encodeURIComponent(
+      `${seg.modelId || 'v'}_${Number(seg.rawDurationSec || 0).toFixed(2)}_${(seg.spokenText || '').length}`
+    );
     aud.src = withAuthCode(
-      `/api/video-projects/${project.id}/segments/${seg.id}/audio?v=${mediaVersionRef.current}`
+      `/api/video-projects/${project.id}/segments/${seg.id}/audio?v=${segVer}`
     );
     aud.play().catch(() => {
       setPlayingSegId((cur) => (cur === seg.id ? null : cur));

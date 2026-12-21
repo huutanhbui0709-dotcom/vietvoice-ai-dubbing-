@@ -24,6 +24,9 @@ export const db = new DatabaseSync(DB_PATH);
 db.exec(`
   PRAGMA journal_mode = WAL;
   PRAGMA synchronous = NORMAL;
+  PRAGMA busy_timeout = 5000;
+  PRAGMA temp_store = MEMORY;
+  PRAGMA cache_size = -16000;
 
   CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
@@ -137,6 +140,12 @@ db.exec(`
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
+
+  CREATE INDEX IF NOT EXISTS idx_video_projects_ws_updated ON video_projects(workspace_id, updated_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_video_projects_shared_updated ON video_projects(is_shared, updated_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_jobs_ws_created ON jobs(workspace_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_jobs_shared_created ON jobs(is_shared, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_router_logs_ts ON router_logs(timestamp DESC);
 `);
 
 // Safe migration for existing databases
@@ -213,10 +222,18 @@ export function verifyMemberToken(token) {
   return { id: row.id, username: row.username, displayName: row.display_name };
 }
 
+const REQ_MEMBER_CACHE = Symbol('vv_req_member');
+
 export function getRequestMember(req) {
+  if (req && Object.prototype.hasOwnProperty.call(req, REQ_MEMBER_CACHE)) {
+    return req[REQ_MEMBER_CACHE];
+  }
   const token = String(req?.headers?.['x-member-token'] || req?.query?.mt || '').trim();
-  if (!token) return null;
-  return verifyMemberToken(token);
+  const resolved = token ? verifyMemberToken(token) : null;
+  if (req && typeof req === 'object') {
+    req[REQ_MEMBER_CACHE] = resolved;
+  }
+  return resolved;
 }
 
 export function loginOrRegisterMember({ name, pin, legacyWorkspaceId = '' }) {
@@ -302,11 +319,23 @@ export function canManageWorkspaceItem(rowOrWorkspaceId, req) {
   return isWorkspaceOwner(rowOrWorkspaceId, req, { allowShared: false });
 }
 
+const settingsCache = new Map();
+
 export function getSetting(key, fallback = null) {
+  if (settingsCache.has(key)) {
+    const cached = settingsCache.get(key);
+    if (cached === undefined) return fallback;
+    return typeof cached === 'object' && cached !== null ? structuredClone(cached) : cached;
+  }
   const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key);
-  if (!row) return fallback;
+  if (!row) {
+    settingsCache.set(key, undefined);
+    return fallback;
+  }
   try {
-    return JSON.parse(row.value);
+    const parsed = JSON.parse(row.value);
+    settingsCache.set(key, parsed);
+    return typeof parsed === 'object' && parsed !== null ? structuredClone(parsed) : parsed;
   } catch {
     return fallback;
   }
@@ -320,6 +349,10 @@ export function setSetting(key, value) {
       value = excluded.value,
       updated_at = excluded.updated_at
   `).run(key, JSON.stringify(value), nowIso());
+  settingsCache.set(
+    key,
+    typeof value === 'object' && value !== null ? structuredClone(value) : value
+  );
 }
 
 function seedDefaults() {
