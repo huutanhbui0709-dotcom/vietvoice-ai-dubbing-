@@ -307,8 +307,8 @@ router.post('/:id/upload-bgm', diskUpload.single('bgm'), (req, res) => {
   if (!req.file) {
     return res.status(400).json({ error: 'Vui lòng chọn file nhạc nền (.mp3, .wav, .m4a).' });
   }
-  if (row.bgm_path && fs.existsSync(row.bgm_path)) {
-    fs.promises.unlink(row.bgm_path).catch(() => {});
+  if (row.bgm_path && row.bgm_path !== req.file.path) {
+    scheduleFileCleanup([row.bgm_path]);
   }
 
   db.prepare(`
@@ -326,8 +326,8 @@ router.post('/:id/upload-bgm', diskUpload.single('bgm'), (req, res) => {
 router.delete('/:id/bgm', (req, res) => {
   const row = db.prepare('SELECT * FROM video_projects WHERE id = ?').get(req.params.id);
   if (!row) return res.status(404).json({ error: 'Không tìm thấy dự án video.' });
-  if (row.bgm_path && fs.existsSync(row.bgm_path)) {
-    fs.promises.unlink(row.bgm_path).catch(() => {});
+  if (row.bgm_path) {
+    scheduleFileCleanup([row.bgm_path]);
   }
   db.prepare(`UPDATE video_projects SET bgm_path = '', bgm_name = '', updated_at = ? WHERE id = ?`).run(
     nowIso(),
@@ -754,6 +754,27 @@ router.get('/:id/source-video', (req, res) => {
   }
   setMediaCacheHeaders(req, res);
   res.sendFile(path.resolve(row.source_video_path));
+});
+
+router.get('/:id/bgm', (req, res) => {
+  const row = db
+    .prepare('SELECT bgm_path FROM video_projects WHERE id = ?')
+    .get(req.params.id);
+  if (!row || !row.bgm_path || !fs.existsSync(row.bgm_path)) {
+    return res.status(404).json({ error: 'Dự án chưa có file nhạc nền.' });
+  }
+  const ext = path.extname(row.bgm_path).toLowerCase();
+  const mimeByExt = {
+    '.mp3': 'audio/mpeg',
+    '.wav': 'audio/wav',
+    '.m4a': 'audio/mp4',
+    '.aac': 'audio/aac',
+    '.ogg': 'audio/ogg',
+    '.flac': 'audio/flac'
+  };
+  res.setHeader('Content-Type', mimeByExt[ext] || 'audio/mpeg');
+  setMediaCacheHeaders(req, res);
+  res.sendFile(path.resolve(row.bgm_path));
 });
 
 router.get('/:id/master-voice.mp3', async (req, res) => {

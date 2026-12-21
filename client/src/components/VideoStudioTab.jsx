@@ -398,6 +398,7 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
   const videoRef = useRef(null);
   const playheadRef = useRef(0);
   const audioEngineRef = useRef(null);
+  const bgmAudioRef = useRef(null);
   const isVideoPlayingRef = useRef(false);
   const previewModeRef = useRef('sync');
   const previewSpeedRef = useRef(1);
@@ -456,6 +457,40 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
     return audioEngineRef.current;
   }
 
+  function syncBgmAudioAt(timeSec, playingOverride = null) {
+    const bgm = bgmAudioRef.current;
+    const curProj = projectRef.current;
+    if (!bgm) return;
+    const playing =
+      playingOverride !== null
+        ? Boolean(playingOverride) && previewModeRef.current === 'sync'
+        : isVideoPlayingRef.current && previewModeRef.current === 'sync';
+    const vol = Math.max(0, Math.min(1, Number(curProj?.editorConfig?.bgmVolume ?? 0.15)));
+    if (!curProj?.hasBgm || previewModeRef.current !== 'sync' || !playing || vol <= 0.001) {
+      if (!bgm.paused) bgm.pause();
+      return;
+    }
+    bgm.volume = vol;
+    bgm.preservesPitch = true;
+    const rate = Math.max(0.25, Math.min(4.0, Number(previewSpeedRef.current || 1)));
+    if (Math.abs(bgm.playbackRate - rate) > 0.01) {
+      bgm.playbackRate = rate;
+    }
+    if (bgm.readyState >= 1 && Number.isFinite(bgm.duration) && bgm.duration > 0.1) {
+      const targetT = ((Number(timeSec || 0) % bgm.duration) + bgm.duration) % bgm.duration;
+      const rawDiff = Math.abs(bgm.currentTime - targetT);
+      const circularDiff = Math.min(rawDiff, Math.abs(bgm.duration - rawDiff));
+      if (circularDiff > 0.25) {
+        try {
+          bgm.currentTime = targetT;
+        } catch {}
+      }
+      if (bgm.paused) {
+        bgm.play().catch(() => {});
+      }
+    }
+  }
+
   function syncLiveAudioAt(timeSec, playingOverride = null) {
     const curProj = projectRef.current;
     const playing =
@@ -464,6 +499,7 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
         : isVideoPlayingRef.current && previewModeRef.current === 'sync';
     if (!curProj?.id || previewModeRef.current !== 'sync') {
       audioEngineRef.current?.pauseAll();
+      bgmAudioRef.current?.pause();
       return;
     }
     getAudioEngine().sync({
@@ -474,6 +510,7 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
       volume: Math.max(0, Math.min(1, Number(curProj.editorConfig?.voiceVolume ?? 1))),
       previewSpeed: previewSpeedRef.current || 1
     });
+    syncBgmAudioAt(timeSec, playing);
   }
 
   useEffect(() => {
@@ -748,17 +785,22 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
         previewSpeed,
         segments: project?.segments || []
       });
+      syncBgmAudioAt(playheadRef.current, isVideoPlayingRef.current);
     } else {
       vid.muted = false;
       vid.volume = 1;
       audioEngineRef.current?.pauseAll();
+      bgmAudioRef.current?.pause();
     }
   }, [
     previewMode,
     previewSpeed,
     config.originalVolume,
     config.voiceVolume,
+    config.bgmVolume,
     project?.id,
+    project?.hasBgm,
+    project?.bgmVersion,
     project?.segments
   ]);
 
@@ -805,6 +847,7 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
 
     if (previewMode === 'final') {
       audioEngineRef.current?.pauseAll();
+      bgmAudioRef.current?.pause();
       vid.play().catch(() => {});
       return;
     }
@@ -832,6 +875,7 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
     setIsVideoPlaying(true);
     if (previewMode !== 'sync') {
       audioEngineRef.current?.pauseAll();
+      bgmAudioRef.current?.pause();
       return;
     }
     syncLiveAudioAt(playheadRef.current, true);
@@ -846,6 +890,7 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
     isVideoPlayingRef.current = false;
     setIsVideoPlaying(false);
     audioEngineRef.current?.pauseAll();
+    bgmAudioRef.current?.pause();
   }
 
   function togglePlayPause() {
@@ -854,6 +899,7 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
       setIsVideoPlaying(false);
       videoRef.current?.pause();
       audioEngineRef.current?.pauseAll();
+      bgmAudioRef.current?.pause();
     } else {
       startTimelinePlayback();
     }
@@ -1010,6 +1056,7 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
     try {
       videoRef.current?.pause();
       audioEngineRef.current?.pauseAll();
+      bgmAudioRef.current?.pause();
       const res = await api.replaceSourceVideo(current.id, file);
       const updated = res.project;
       const oldDur = Number(res.previousDurationSec ?? current.videoDurationSec ?? 0);
@@ -2034,6 +2081,7 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
       setIsVideoPlaying(false);
       videoRef.current?.pause();
       audioEngineRef.current?.pauseAll();
+      bgmAudioRef.current?.pause();
     }
     setPlayingSegId(seg.id);
     aud.src = getSegmentAudioUrl(project.id, seg);
@@ -2097,6 +2145,7 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
     : Math.max(28, stickerTimelineLanes.length * STICKER_ROW_PX + 8);
   const freezeTrackOffset = 94 + stickerAreaHeight;
   const zoomTrackOffset = freezeTrackOffset + (normalizedFreezes.length > 0 ? 24 : 0);
+  const bgmTrackOffset = zoomTrackOffset + (zoomEffects.length > 0 ? 24 : 0);
 
   const activeFreezeAtPlayhead = useMemo(() => {
     if (previewMode !== 'sync' || normalizedFreezes.length === 0) return null;
@@ -2155,6 +2204,7 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
           isVideoPlayingRef.current = false;
           setIsVideoPlaying(false);
           audioEngineRef.current?.pauseAll();
+          bgmAudioRef.current?.pause();
           return;
         }
       } else if (vid) {
@@ -2181,6 +2231,7 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
             isVideoPlayingRef.current = false;
             setIsVideoPlaying(false);
             audioEngineRef.current?.pauseAll();
+            bgmAudioRef.current?.pause();
             return;
           }
         } else {
@@ -3371,6 +3422,24 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
                       )}
                     </button>
                   </div>
+
+                  {/* Hidden synchronized looping BGM track during Timeline Preview */}
+                  {previewMode === 'sync' && project.hasBgm && (
+                    <audio
+                      key={`bgm-${project.id}-${project.bgmVersion || ''}`}
+                      ref={bgmAudioRef}
+                      loop
+                      preload="auto"
+                      onLoadedMetadata={() => {
+                        if (isVideoPlayingRef.current && previewModeRef.current === 'sync') {
+                          syncBgmAudioAt(playheadRef.current, true);
+                        }
+                      }}
+                      src={withAuthCode(
+                        `/api/video-projects/${project.id}/bgm${project.bgmVersion ? `?v=${encodeURIComponent(project.bgmVersion)}` : ''}`
+                      )}
+                    />
+                  )}
                 </div>
               </div>
             </div>
@@ -3994,7 +4063,7 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
                   rulerTicks.push(Math.min(dur, Number(t.toFixed(2))));
                 }
                 const stickerCount = (project.stickers || []).length;
-                const totalGridH = zoomTrackOffset + (zoomEffects.length > 0 ? 24 : 0);
+                const totalGridH = bgmTrackOffset + (project.hasBgm ? 24 : 0);
 
                 return (
                   <div className="flex-1 min-h-0 flex flex-col bg-[#090d16]">
@@ -4004,6 +4073,7 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
                         <span className="px-2 py-0.5 rounded-md bg-slate-800/80 text-slate-300 text-[10px] font-medium">
                           {segSummary.total} đoạn • {stickerCount} sticker
                           {totalFreezeSec > 0 ? ` • +${totalFreezeSec.toFixed(1)}s đóng băng` : ''}
+                          {project.hasBgm ? ` • ♪ Nhạc nền (${Math.round(Number(config.bgmVolume ?? 0.15) * 100)}%)` : ''}
                         </span>
                         <div className="flex items-center gap-2.5 text-[10px] text-slate-400">
                           <span className="inline-flex items-center gap-1">
@@ -4157,13 +4227,30 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
 
                             {/* Zoom Header (24px) */}
                             {zoomEffects.length > 0 && (
-                              <div className="h-[24px] px-2 flex items-center justify-between gap-1 relative">
+                              <div className="h-[24px] px-2 flex items-center justify-between gap-1 border-b border-slate-800/90 relative">
                                 <span className="absolute left-2 top-1 bottom-1 w-0.5 rounded-full bg-violet-400" />
                                 <span className="pl-2 text-[10px] font-semibold text-violet-200 truncate">
                                   Zoom
                                 </span>
                                 <span className="text-[9px] text-violet-400 font-mono shrink-0">
                                   {zoomEffects.length}
+                                </span>
+                              </div>
+                            )}
+
+                            {/* BGM Header (24px) */}
+                            {project.hasBgm && (
+                              <div
+                                onClick={() => setEditorToolTab('audio')}
+                                title="Bấm để chỉnh âm lượng hoặc thay/gỡ nhạc nền"
+                                className="h-[24px] px-2 flex items-center justify-between gap-1 relative cursor-pointer hover:bg-slate-800/50 transition"
+                              >
+                                <span className="absolute left-2 top-1 bottom-1 w-0.5 rounded-full bg-teal-400" />
+                                <span className="pl-2 text-[10px] font-semibold text-teal-200 truncate">
+                                  Nhạc nền
+                                </span>
+                                <span className="text-[9px] text-teal-400 font-mono shrink-0">
+                                  {Math.round(Number(config.bgmVolume ?? 0.15) * 100)}%
                                 </span>
                               </div>
                             )}
@@ -4563,7 +4650,7 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
                             {zoomEffects.length > 0 && (
                               <div
                                 style={{ top: `${zoomTrackOffset}px`, height: '24px' }}
-                                className="absolute left-0 right-0 bg-[#0b1120]"
+                                className={`absolute left-0 right-0 bg-[#0b1120] ${project.hasBgm ? 'border-b border-slate-800/80' : ''}`}
                               >
                                 {zoomEffects.map((zm) => {
                                   const leftPct = Math.max(0, Math.min(99.5, (zm.startSec / dur) * 100));
@@ -4589,6 +4676,35 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
                                     </div>
                                   );
                                 })}
+                              </div>
+                            )}
+
+                            {/* Track 6: Background Music Track (height: 24px, loops full timeline) */}
+                            {project.hasBgm && (
+                              <div
+                                style={{ top: `${bgmTrackOffset}px`, height: '24px' }}
+                                className="absolute left-0 right-0 bg-[#09121a]"
+                              >
+                                <div
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setEditorToolTab('audio');
+                                  }}
+                                  title={`Nhạc nền: ${project.bgmName || 'BGM'} • Âm lượng ${Math.round(Number(config.bgmVolume ?? 0.15) * 100)}% (tự lặp xuyên suốt video) — Bấm để chỉnh âm lượng`}
+                                  className={`absolute inset-x-0.5 top-0.5 bottom-0.5 rounded border px-2 flex items-center justify-between gap-2 overflow-hidden text-[9px] font-semibold transition ${
+                                    Number(config.bgmVolume ?? 0.15) <= 0.001
+                                      ? 'border-slate-700 bg-slate-900/60 text-slate-500'
+                                      : 'border-teal-500/70 bg-teal-950/70 text-teal-100 hover:bg-teal-900/70'
+                                  }`}
+                                >
+                                  <span className="inline-flex items-center gap-1.5 truncate">
+                                    <Music className="w-3 h-3 text-teal-400 shrink-0" />
+                                    <span className="truncate">{project.bgmName || 'Nhạc nền'}</span>
+                                  </span>
+                                  <span className="font-mono text-[9px] text-teal-300/90 shrink-0">
+                                    {Math.round(Number(config.bgmVolume ?? 0.15) * 100)}% • Lặp hết video
+                                  </span>
+                                </div>
                               </div>
                             )}
 

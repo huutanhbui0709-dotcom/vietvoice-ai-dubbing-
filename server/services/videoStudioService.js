@@ -1918,6 +1918,15 @@ export function formatVideoProjectRow(row) {
       sourceVideoVersion = String(Date.now());
     }
   }
+  const hasBgm = Boolean(row.bgm_path && fs.existsSync(row.bgm_path));
+  let bgmVersion = '';
+  if (hasBgm) {
+    try {
+      bgmVersion = path.basename(row.bgm_path, path.extname(row.bgm_path));
+    } catch {
+      bgmVersion = String(Date.now());
+    }
+  }
   const hasMasterVoiceMp3 = Boolean(row.master_voice_mp3 && fs.existsSync(row.master_voice_mp3));
   const hasOutputMp4 = Boolean(row.output_mp4 && fs.existsSync(row.output_mp4));
   let masterVoiceVersion = 0;
@@ -1956,7 +1965,8 @@ export function formatVideoProjectRow(row) {
     videoHeight: row.video_height,
     videoFps: row.video_fps,
     hasAudio: Boolean(row.has_audio),
-    hasBgm: Boolean(row.bgm_path && fs.existsSync(row.bgm_path)),
+    hasBgm,
+    bgmVersion,
     bgmName: row.bgm_name,
     rawScript: row.raw_script,
     segments: scheduled.map((s) => ({
