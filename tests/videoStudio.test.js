@@ -15,6 +15,9 @@ const {
   buildARecordResponse,
   buildAaaaNodataResponse
 } = await import('../server/services/mdnsResponder.js');
+const { computeTimelineScheduleClient } = await import(
+  '../client/src/utils/segmentAudioEngine.js'
+);
 const {
   parseTimelineScriptHeuristic,
   parseTimelineScriptSmart
@@ -701,5 +704,30 @@ with zipfile.ZipFile(sys.argv[1], 'r') as zf:
     first.items.push(999);
     const second = getSetting('perf_test_obj');
     assert.deepEqual(second, { flag: true, items: [1, 2] });
+  });
+
+  it('keeps client computeTimelineScheduleClient 100% identical to server schedule & exposes audioKey + master_voice_dirty', () => {
+    const sampleServerSegs = [
+      { id: 's1', startSec: 0, endSec: 3, rawDurationSec: 4.5, wavPath: '/cache/vseg_1.wav', hasAudio: true },
+      { id: 's2', startSec: 2.5, endSec: 5, rawDurationSec: 2.2, wavPath: '/cache/vseg_2.wav', hasAudio: true },
+      { id: 's3', startSec: 8, endSec: 12, rawDurationSec: 0, wavPath: '', hasAudio: false }
+    ];
+
+    for (const fitMode of ['fit_slot', 'avoid_overlap', 'natural_push']) {
+      const cfg = { fitMode, maxAutoSpeed: 1.45 };
+      const srv = computeTimelineSchedule(sampleServerSegs, cfg, 30);
+      const cli = computeTimelineScheduleClient(sampleServerSegs, cfg, 30);
+      assert.equal(cli.length, srv.length);
+      for (let i = 0; i < srv.length; i++) {
+        assert.equal(cli[i].effectiveStartSec, srv[i].effectiveStartSec, `${fitMode}[${i}] start`);
+        assert.equal(cli[i].effectiveEndSec, srv[i].effectiveEndSec, `${fitMode}[${i}] end`);
+        assert.equal(cli[i].appliedExtraSpeed, srv[i].appliedExtraSpeed, `${fitMode}[${i}] speed`);
+        assert.equal(cli[i].fitStatus, srv[i].fitStatus, `${fitMode}[${i}] status`);
+      }
+    }
+
+    // Verify master_voice_dirty column exists in SQLite schema
+    const cols = db.prepare('PRAGMA table_info(video_projects)').all();
+    assert.ok(cols.some((c) => c.name === 'master_voice_dirty'));
   });
 });

@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import express from 'express';
 import multer from 'multer';
 import {
+  OUTPUTS_DIR,
   UPLOADS_DIR,
   canManageWorkspaceItem,
   db,
@@ -19,11 +20,13 @@ import {
 import { exportSegmentsToSrt, parseTimelineScriptSmart } from '../services/scriptParser.js';
 import {
   DEFAULT_EDITOR_CONFIG,
+  computeTimelineSchedule,
   deleteVideoProject,
   emitProjectUpdate,
   emitVideoListChanged,
   enqueueVideoSynthesis,
   exportVideoProjectCapCutZip,
+  getEditedTimelineDurationSec,
   getVideoProjectById,
   hydrateSegmentsFromCache,
   listVideoProjects,
@@ -563,9 +566,45 @@ router.put('/:id', async (req, res) => {
         : 0
       : Number(row.is_shared || 0);
 
+  const hasAnyVoiced = nextSegments.some((s) => s.wavPath && fs.existsSync(s.wavPath));
+  let nextMasterWav = row.master_voice_wav || '';
+  let nextMasterMp3 = row.master_voice_mp3 || '';
+  let nextMasterDirty = Number(row.master_voice_dirty || 0);
+  let nextOutputSrt = row.output_srt || '';
+  const staleAudioFiles = [];
+
+  if (timingChanged && row.status !== 'synthesizing' && row.status !== 'rendering') {
+    const totalTimelineDur = getEditedTimelineDurationSec(
+      row.video_duration_sec,
+      nextConfig.freezeEffects
+    );
+    const scheduled = computeTimelineSchedule(nextSegments, nextConfig, totalTimelineDur);
+    if (scheduled.length > 0) {
+      const srtPath = path.join(OUTPUTS_DIR, `vid_${req.params.id}.srt`);
+      try {
+        fs.writeFileSync(srtPath, exportSegmentsToSrt(scheduled), 'utf8');
+        nextOutputSrt = srtPath;
+      } catch {}
+    } else {
+      nextOutputSrt = '';
+    }
+
+    if (!hasAnyVoiced) {
+      if (nextMasterWav) staleAudioFiles.push(nextMasterWav);
+      if (nextMasterMp3) staleAudioFiles.push(nextMasterMp3);
+      nextMasterWav = '';
+      nextMasterMp3 = '';
+      nextMasterDirty = 0;
+    } else {
+      // Client plays per-segment audio live at 0ms; master-voice.mp3 rebuilds on demand when downloaded
+      nextMasterDirty = 1;
+    }
+  }
+
   db.prepare(`
     UPDATE video_projects
-    SET title = ?, raw_script = ?, segments_json = ?, stickers_json = ?, editor_config_json = ?, is_shared = ?, updated_at = ?
+    SET title = ?, raw_script = ?, segments_json = ?, stickers_json = ?, editor_config_json = ?, is_shared = ?,
+        master_voice_wav = ?, master_voice_mp3 = ?, master_voice_dirty = ?, output_srt = ?, updated_at = ?
     WHERE id = ?
   `).run(
     title,
@@ -574,17 +613,17 @@ router.put('/:id', async (req, res) => {
     JSON.stringify(nextStickers),
     JSON.stringify(nextConfig),
     nextIsShared,
+    nextMasterWav,
+    nextMasterMp3,
+    nextMasterDirty,
+    nextOutputSrt,
     nowIso(),
     req.params.id
   );
 
-  // Trigger non-blocking background audio re-sync after DB is already committed (so PUT returns in ~5ms)
-  // Also runs when the last voiced segment was removed so stale master_voice_mp3 is cleaned up
-  const willSyncAudio =
-    timingChanged &&
-    row.status !== 'synthesizing' &&
-    row.status !== 'rendering' &&
-    (nextSegments.some((s) => s.wavPath && fs.existsSync(s.wavPath)) || Boolean(row.master_voice_mp3));
+  if (staleAudioFiles.length > 0) {
+    scheduleFileCleanup(staleAudioFiles);
+  }
 
   const savedProject = getVideoProjectById(req.params.id);
   emitProjectUpdate(req.params.id, {
@@ -595,18 +634,9 @@ router.put('/:id', async (req, res) => {
     emitVideoListChanged(req.params.id);
   }
 
-  if (willSyncAudio) {
-    const pid = req.params.id;
-    setImmediate(() => {
-      syncMasterVoiceForProject(pid).catch((err) => {
-        console.error(`[VideoProject ${pid}] syncMasterVoice error:`, err);
-      });
-    });
-  }
-
   res.json({
     project: withProjectManage(savedProject, req),
-    syncingAudio: willSyncAudio
+    syncingAudio: false
   });
 });
 
@@ -726,22 +756,39 @@ router.get('/:id/source-video', (req, res) => {
   res.sendFile(path.resolve(row.source_video_path));
 });
 
-router.get('/:id/master-voice.mp3', (req, res) => {
-  const row = db
-    .prepare('SELECT title, master_voice_mp3 FROM video_projects WHERE id = ?')
-    .get(req.params.id);
-  if (!row || !row.master_voice_mp3 || !fs.existsSync(row.master_voice_mp3)) {
-    return res.status(404).json({ error: 'Chưa có file âm thanh lồng tiếng tổng hợp.' });
+router.get('/:id/master-voice.mp3', async (req, res) => {
+  try {
+    let row = db
+      .prepare('SELECT title, status, master_voice_mp3, master_voice_dirty FROM video_projects WHERE id = ?')
+      .get(req.params.id);
+    if (!row) {
+      return res.status(404).json({ error: 'Không tìm thấy dự án video.' });
+    }
+    const needsBuild =
+      Number(row.master_voice_dirty || 0) === 1 ||
+      !row.master_voice_mp3 ||
+      !fs.existsSync(row.master_voice_mp3);
+    if (needsBuild && row.status !== 'synthesizing' && row.status !== 'rendering') {
+      await syncMasterVoiceForProject(req.params.id);
+      row = db
+        .prepare('SELECT title, status, master_voice_mp3, master_voice_dirty FROM video_projects WHERE id = ?')
+        .get(req.params.id);
+    }
+    if (!row || !row.master_voice_mp3 || !fs.existsSync(row.master_voice_mp3)) {
+      return res.status(404).json({ error: 'Chưa có file âm thanh lồng tiếng tổng hợp.' });
+    }
+    res.setHeader('Content-Type', 'audio/mpeg');
+    setMediaCacheHeaders(req, res);
+    if (req.query.download === '1') {
+      res.setHeader(
+        'Content-Disposition',
+        buildAttachmentHeader(safeDownloadFilename(row.title, '_voiceover.mp3'))
+      );
+    }
+    res.sendFile(path.resolve(row.master_voice_mp3));
+  } catch (err) {
+    res.status(500).json({ error: err.message || 'Không thể tổng hợp file MP3.' });
   }
-  res.setHeader('Content-Type', 'audio/mpeg');
-  setMediaCacheHeaders(req, res);
-  if (req.query.download === '1') {
-    res.setHeader(
-      'Content-Disposition',
-      buildAttachmentHeader(safeDownloadFilename(row.title, '_voiceover.mp3'))
-    );
-  }
-  res.sendFile(path.resolve(row.master_voice_mp3));
 });
 
 router.get('/:id/segments/:segId/audio', (req, res) => {

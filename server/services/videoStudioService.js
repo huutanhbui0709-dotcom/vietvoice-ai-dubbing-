@@ -560,7 +560,7 @@ export async function syncMasterVoiceForProject(projectId) {
             await fs.promises.writeFile(srtPath, exportSegmentsToSrt(scheduled), 'utf8').catch(() => {});
             db.prepare(`
               UPDATE video_projects
-              SET master_voice_wav = '', master_voice_mp3 = '', output_srt = ?
+              SET master_voice_wav = '', master_voice_mp3 = '', master_voice_dirty = 0, output_srt = ?
               WHERE id = ?
             `).run(scheduled.length > 0 ? srtPath : '', projectId);
             scheduleFileCleanup(prevFiles);
@@ -595,10 +595,10 @@ export async function syncMasterVoiceForProject(projectId) {
           prevFiles.push(latestRow.master_voice_mp3);
         }
 
-        // Only update audio/SRT pointers — NEVER overwrite segments_json or raw_script!
+        // Only update audio/SRT/dirty pointers — NEVER overwrite segments_json or raw_script!
         db.prepare(`
           UPDATE video_projects
-          SET master_voice_wav = ?, master_voice_mp3 = ?, output_srt = ?
+          SET master_voice_wav = ?, master_voice_mp3 = ?, master_voice_dirty = 0, output_srt = ?
           WHERE id = ?
         `).run(masterWavPath, masterMp3Path, srtPath, projectId);
 
@@ -1113,7 +1113,7 @@ export async function synthesizeVideoProjectSegments(
           stage_message = ?,
           raw_script = ?,
           segments_json = ?, locked_model_id = ?,
-          master_voice_wav = ?, master_voice_mp3 = ?, output_srt = ?, updated_at = ?
+          master_voice_wav = ?, master_voice_mp3 = ?, master_voice_dirty = 0, output_srt = ?, updated_at = ?
       WHERE id = ?
     `).run(
       moreQueued ? 'synthesizing' : 'ready',
@@ -1860,7 +1860,7 @@ export async function renderVideoProjectMp4(projectId) {
       UPDATE video_projects
       SET status = 'completed', progress = 100,
           stage_message = 'Xuất video MP4 thành phẩm hoàn tất!',
-          master_voice_wav = ?, master_voice_mp3 = ?,
+          master_voice_wav = ?, master_voice_mp3 = ?, master_voice_dirty = 0,
           output_mp4 = ?, output_srt = ?, output_size_bytes = ?, updated_at = ?
       WHERE id = ?
     `).run(
@@ -1968,6 +1968,7 @@ export function formatVideoProjectRow(row) {
       spokenText: s.spokenText,
       autoFitEnd: Boolean(s.autoFitEnd),
       hasAudio: Boolean(s.wavPath && fs.existsSync(s.wavPath)),
+      audioKey: s.wavPath ? path.basename(s.wavPath) : '',
       modelId: s.modelId || '',
       rawDurationSec: s.rawDurationSec || 0,
       slotDurationSec: s.slotDurationSec || 0,

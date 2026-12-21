@@ -50,6 +50,10 @@ import {
   createStickerFromTemplate,
   safeUuid
 } from './StickerOverlay';
+import {
+  computeTimelineScheduleClient,
+  createSegmentAudioEngine
+} from '../utils/segmentAudioEngine';
 
 const ACTIVE_VIDEO_PROJECT_KEY = 'vietvoice_active_video_project_v1';
 const VIDEO_SCRIPT_DRAFT_KEY = 'vietvoice_video_script_draft_v1';
@@ -393,7 +397,10 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
   const stageScrollRef = useRef(null);
   const videoRef = useRef(null);
   const playheadRef = useRef(0);
-  const masterAudioRef = useRef(null);
+  const audioEngineRef = useRef(null);
+  const isVideoPlayingRef = useRef(false);
+  const previewModeRef = useRef('sync');
+  const previewSpeedRef = useRef(1);
   const segPreviewAudioRef = useRef(null);
   const videoInputRef = useRef(null);
   const replaceVideoInputRef = useRef(null);
@@ -417,6 +424,64 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
   const prevProjectStatusRef = useRef('');
   const syncingAudioTimerRef = useRef(null);
   projectRef.current = project;
+  isVideoPlayingRef.current = isVideoPlaying;
+  previewModeRef.current = previewMode;
+  previewSpeedRef.current = previewSpeed;
+
+  function getSegmentAudioUrl(projectId, seg) {
+    const segVer = encodeURIComponent(
+      seg.audioKey ||
+        `${seg.modelId || 'v'}_${Number(seg.rawDurationSec || 0).toFixed(2)}_${(seg.spokenText || '').length}`
+    );
+    return withAuthCode(`/api/video-projects/${projectId}/segments/${seg.id}/audio?v=${segVer}`);
+  }
+
+  function getAudioEngine() {
+    if (!audioEngineRef.current) {
+      audioEngineRef.current = createSegmentAudioEngine({
+        buildUrl: (projectId, seg) => getSegmentAudioUrl(projectId, seg),
+        getLiveState: () => {
+          const curProj = projectRef.current;
+          return {
+            projectId: curProj?.id || '',
+            playheadSec: playheadRef.current,
+            isPlaying: isVideoPlayingRef.current && previewModeRef.current === 'sync',
+            segments: curProj?.segments || [],
+            volume: Math.max(0, Math.min(1, Number(curProj?.editorConfig?.voiceVolume ?? 1))),
+            previewSpeed: previewSpeedRef.current || 1
+          };
+        }
+      });
+    }
+    return audioEngineRef.current;
+  }
+
+  function syncLiveAudioAt(timeSec, playingOverride = null) {
+    const curProj = projectRef.current;
+    const playing =
+      playingOverride !== null
+        ? Boolean(playingOverride) && previewModeRef.current === 'sync'
+        : isVideoPlayingRef.current && previewModeRef.current === 'sync';
+    if (!curProj?.id || previewModeRef.current !== 'sync') {
+      audioEngineRef.current?.pauseAll();
+      return;
+    }
+    getAudioEngine().sync({
+      projectId: curProj.id,
+      playheadSec: Number(timeSec || 0),
+      isPlaying: playing,
+      segments: curProj.segments || [],
+      volume: Math.max(0, Math.min(1, Number(curProj.editorConfig?.voiceVolume ?? 1))),
+      previewSpeed: previewSpeedRef.current || 1
+    });
+  }
+
+  useEffect(() => {
+    return () => {
+      audioEngineRef.current?.dispose();
+      audioEngineRef.current = null;
+    };
+  }, []);
 
   function mergeServerProject(prev, incoming) {
     if (!incoming) return prev;
@@ -674,63 +739,72 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
 
   useEffect(() => {
     const vid = videoRef.current;
-    const aud = masterAudioRef.current;
     if (!vid) return;
     if (previewMode === 'sync') {
       vid.volume = Math.max(0, Math.min(1, Number(config.originalVolume ?? 0)));
       vid.muted = Number(config.originalVolume ?? 0) <= 0.005;
-      if (aud) {
-        aud.volume = Math.max(0, Math.min(1, Number(config.voiceVolume ?? 1)));
-      }
+      audioEngineRef.current?.updateVolumeAndSpeed({
+        volume: Math.max(0, Math.min(1, Number(config.voiceVolume ?? 1))),
+        previewSpeed,
+        segments: project?.segments || []
+      });
     } else {
       vid.muted = false;
       vid.volume = 1;
+      audioEngineRef.current?.pauseAll();
     }
   }, [
     previewMode,
+    previewSpeed,
     config.originalVolume,
     config.voiceVolume,
     project?.id,
-    project?.masterVoiceVersion
+    project?.segments
   ]);
 
   useEffect(() => {
     const vid = videoRef.current;
-    const aud = masterAudioRef.current;
     if (vid) {
       vid.playbackRate = previewSpeed;
       vid.preservesPitch = true;
     }
-    if (aud) {
-      aud.playbackRate = previewSpeed;
-      aud.preservesPitch = true;
-    }
-  }, [
-    previewSpeed,
-    previewMode,
-    project?.id,
-    project?.hasMasterVoiceMp3,
-    project?.masterVoiceVersion
-  ]);
+    audioEngineRef.current?.updateVolumeAndSpeed({
+      volume: Math.max(0, Math.min(1, Number(config.voiceVolume ?? 1))),
+      previewSpeed,
+      segments: project?.segments || []
+    });
+  }, [previewSpeed, previewMode, project?.id, config.voiceVolume, project?.segments]);
 
-  // If master-voice.mp3 was rebuilt while playing, align the freshly mounted <audio> to current playhead
+  // 0ms live audio sync: whenever segments/positions/project/playback state change,
+  // immediately cut off moved clips and trigger/prefetch clips at their live timestamps.
   useEffect(() => {
-    if (!isVideoPlaying || previewMode !== 'sync' || !project?.masterVoiceVersion) return;
-    const aud = masterAudioRef.current;
-    if (!aud) return;
-    aud.volume = Math.max(0, Math.min(1, Number(config.voiceVolume ?? 1)));
-    aud.playbackRate = previewSpeed;
-    aud.currentTime = playheadRef.current;
-    aud.play().catch(() => {});
-  }, [project?.masterVoiceVersion]);
+    if (!project?.id || previewMode !== 'sync') {
+      audioEngineRef.current?.pauseAll();
+      return;
+    }
+    getAudioEngine().sync({
+      projectId: project.id,
+      playheadSec: playheadRef.current,
+      isPlaying: isVideoPlaying,
+      segments: project.segments || [],
+      volume: Math.max(0, Math.min(1, Number(config.voiceVolume ?? 1))),
+      previewSpeed
+    });
+  }, [project?.id, project?.segments, previewMode, isVideoPlaying, config.voiceVolume, previewSpeed]);
 
   function startTimelinePlayback() {
     const vid = videoRef.current;
     if (!vid) return;
+    if (segPreviewAudioRef.current && !segPreviewAudioRef.current.paused) {
+      segPreviewAudioRef.current.pause();
+      setPlayingSegId(null);
+    }
     vid.playbackRate = previewSpeed;
+    isVideoPlayingRef.current = true;
     setIsVideoPlaying(true);
 
     if (previewMode === 'final') {
+      audioEngineRef.current?.pauseAll();
       vid.play().catch(() => {});
       return;
     }
@@ -749,27 +823,18 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
       }
     }
 
-    if (project?.hasMasterVoiceMp3 && masterAudioRef.current) {
-      masterAudioRef.current.playbackRate = previewSpeed;
-      if (Math.abs(masterAudioRef.current.currentTime - curT) > 0.18) {
-        masterAudioRef.current.currentTime = curT;
-      }
-      masterAudioRef.current.play().catch(() => {});
-    }
+    syncLiveAudioAt(curT, true);
   }
 
   function handleVideoPlay() {
     if (videoRef.current) videoRef.current.playbackRate = previewSpeed;
+    isVideoPlayingRef.current = true;
     setIsVideoPlaying(true);
-    if (previewMode !== 'sync' || !project?.hasMasterVoiceMp3) return;
-    const aud = masterAudioRef.current;
-    if (aud) {
-      aud.playbackRate = previewSpeed;
-      if (Math.abs(aud.currentTime - playheadRef.current) > 0.18) {
-        aud.currentTime = playheadRef.current;
-      }
-      aud.play().catch(() => {});
+    if (previewMode !== 'sync') {
+      audioEngineRef.current?.pauseAll();
+      return;
     }
+    syncLiveAudioAt(playheadRef.current, true);
   }
 
   function handleVideoPause() {
@@ -778,15 +843,17 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
       const mapped = mapTimelineToSourceClient(playheadRef.current, normalizedFreezes);
       if (mapped.isFrozen) return;
     }
+    isVideoPlayingRef.current = false;
     setIsVideoPlaying(false);
-    masterAudioRef.current?.pause();
+    audioEngineRef.current?.pauseAll();
   }
 
   function togglePlayPause() {
     if (isVideoPlaying) {
+      isVideoPlayingRef.current = false;
       setIsVideoPlaying(false);
       videoRef.current?.pause();
-      masterAudioRef.current?.pause();
+      audioEngineRef.current?.pauseAll();
     } else {
       startTimelinePlayback();
     }
@@ -830,6 +897,7 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
     setSmoothTimeSec(safe);
 
     if (previewMode === 'final') {
+      audioEngineRef.current?.pauseAll();
       if (videoRef.current) videoRef.current.currentTime = safe;
       return;
     }
@@ -843,9 +911,7 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
       }
       videoRef.current.currentTime = mapped.sourceSec;
     }
-    if (masterAudioRef.current) {
-      masterAudioRef.current.currentTime = safe;
-    }
+    syncLiveAudioAt(safe, isVideoPlayingRef.current);
   }
 
   const scrollSegmentIntoList = useCallback((segId) => {
@@ -943,7 +1009,7 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
     setReplacingVideo(true);
     try {
       videoRef.current?.pause();
-      masterAudioRef.current?.pause();
+      audioEngineRef.current?.pauseAll();
       const res = await api.replaceSourceVideo(current.id, file);
       const updated = res.project;
       const oldDur = Number(res.previousDurationSec ?? current.videoDurationSec ?? 0);
@@ -1210,7 +1276,19 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
     if (!project) return;
     recordUndoSnapshot(`Chỉnh ${field}`, `cfg:${field}`);
     const nextConfig = { ...project.editorConfig, [field]: value };
-    setProject((prev) => ({ ...prev, editorConfig: nextConfig }));
+    const affectsSchedule =
+      field === 'fitMode' || field === 'maxAutoSpeed' || field === 'freezeEffects';
+    setProject((prev) => {
+      if (!prev) return prev;
+      const nextSegs = affectsSchedule
+        ? computeTimelineScheduleClient(
+            prev.segments || [],
+            nextConfig,
+            Number(prev.videoDurationSec || 0) + totalFreezeSec
+          )
+        : prev.segments;
+      return { ...prev, editorConfig: nextConfig, segments: nextSegs };
+    });
     scheduleSaveProject({ editorConfig: nextConfig });
   }
 
@@ -1266,13 +1344,14 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
     };
 
     const shiftedSegments = shiftTimelineItems(project.segments, insertTimelineSec, durationSec);
-    const nextSegments = [...shiftedSegments, newGuideSeg]
-      .sort((a, b) => a.startSec - b.startSec)
-      .map((s, idx) => ({ ...s, index: idx + 1 }));
+    const nextConfig = { ...config, freezeEffects: nextFreezes, zoomEffects: shiftTimelineItems(config.zoomEffects, insertTimelineSec, durationSec) };
+    const nextSegments = computeTimelineScheduleClient(
+      [...shiftedSegments, newGuideSeg].sort((a, b) => a.startSec - b.startSec),
+      nextConfig,
+      Number(project.videoDurationSec || 0) + totalFreezeSec + durationSec
+    );
 
     const nextStickers = shiftTimelineItems(project.stickers, insertTimelineSec, durationSec);
-    const nextZooms = shiftTimelineItems(config.zoomEffects, insertTimelineSec, durationSec);
-    const nextConfig = { ...config, freezeEffects: nextFreezes, zoomEffects: nextZooms };
 
     setProject((prev) => ({
       ...prev,
@@ -1332,15 +1411,20 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
     const nextStickers = shiftTimelineItems(project.stickers, oldFr.endSec - 0.05, delta);
     const nextZooms = shiftTimelineItems(config.zoomEffects, oldFr.endSec - 0.05, delta);
     const nextConfig = { ...config, freezeEffects: nextFreezes, zoomEffects: nextZooms };
+    const scheduledNextSegments = computeTimelineScheduleClient(
+      nextSegments,
+      nextConfig,
+      Number(project.videoDurationSec || 0) + totalFreezeSec + delta
+    );
 
     setProject((prev) => ({
       ...prev,
-      segments: nextSegments,
+      segments: scheduledNextSegments,
       stickers: nextStickers,
       editorConfig: nextConfig
     }));
     scheduleSaveProject({
-      segments: nextSegments,
+      segments: scheduledNextSegments,
       stickers: nextStickers,
       editorConfig: nextConfig
     });
@@ -1381,18 +1465,26 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
     const nextStickers = shiftTimelineItems(project.stickers, oldFr.endSec - 0.05, delta);
     const nextZooms = shiftTimelineItems(config.zoomEffects, oldFr.endSec - 0.05, delta);
     const nextConfig = { ...config, freezeEffects: nextFreezes, zoomEffects: nextZooms };
+    const scheduledNextSegments = computeTimelineScheduleClient(
+      nextSegments,
+      nextConfig,
+      Number(project.videoDurationSec || 0) + totalFreezeSec + delta
+    );
 
     setProject((prev) => ({
       ...prev,
-      segments: nextSegments,
+      segments: scheduledNextSegments,
       stickers: nextStickers,
       editorConfig: nextConfig
     }));
-    scheduleSaveProject({
-      segments: nextSegments,
-      stickers: nextStickers,
-      editorConfig: nextConfig
-    });
+    scheduleSaveProject(
+      {
+        segments: scheduledNextSegments,
+        stickers: nextStickers,
+        editorConfig: nextConfig
+      },
+      { immediate: true }
+    );
   }
 
   function handleUpdateEffectList(field, id, patch) {
@@ -1491,10 +1583,12 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
     let nextSegments = (activeProject.segments || []).map((s) =>
       s.id === segId ? { ...s, ...nextPatch } : s
     );
-    if (nextPatch.startSec !== undefined) {
-      nextSegments = [...nextSegments]
-        .sort((a, b) => Number(a.startSec || 0) - Number(b.startSec || 0))
-        .map((s, idx) => ({ ...s, index: idx + 1 }));
+    if (nextPatch.startSec !== undefined || nextPatch.endSec !== undefined) {
+      nextSegments = computeTimelineScheduleClient(
+        [...nextSegments].sort((a, b) => Number(a.startSec || 0) - Number(b.startSec || 0)),
+        activeProject.editorConfig,
+        Number(activeProject.videoDurationSec || 0) + totalFreezeSec
+      );
     }
     setProject((prev) => ({ ...prev, segments: nextSegments }));
     if (previewMode === 'final') setPreviewMode('sync');
@@ -1935,13 +2029,14 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
       setPlayingSegId(null);
       return;
     }
+    if (isVideoPlayingRef.current) {
+      isVideoPlayingRef.current = false;
+      setIsVideoPlaying(false);
+      videoRef.current?.pause();
+      audioEngineRef.current?.pauseAll();
+    }
     setPlayingSegId(seg.id);
-    const segVer = encodeURIComponent(
-      `${seg.modelId || 'v'}_${Number(seg.rawDurationSec || 0).toFixed(2)}_${(seg.spokenText || '').length}`
-    );
-    aud.src = withAuthCode(
-      `/api/video-projects/${project.id}/segments/${seg.id}/audio?v=${segVer}`
-    );
+    aud.src = getSegmentAudioUrl(project.id, seg);
     aud.play().catch(() => {
       setPlayingSegId((cur) => (cur === seg.id ? null : cur));
     });
@@ -2012,15 +2107,15 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
     );
   }, [previewMode, normalizedFreezes, playheadSec]);
 
-  // Master Timeline Clock: drives Freeze holds (pauses <video> at sourceSec while timeline & voiceover advance)
-  // and 60fps smooth Zoom interpolation during playback.
+  // Master Timeline Clock: drives real-time per-segment voiceover sync (always active in sync mode),
+  // Freeze holds (pauses <video> at sourceSec while timeline & voiceover advance), and 60fps Zoom interpolation.
   useEffect(() => {
     if (!isVideoPlaying || previewMode !== 'sync') return;
-    if (normalizedFreezes.length === 0 && zoomEffects.length === 0) return;
 
     let rafId = 0;
     let lastPerf = performance.now();
     const totalTimelineDur = (project?.videoDurationSec || 0) + totalFreezeSec;
+    const hasVisualClockEffects = normalizedFreezes.length > 0 || zoomEffects.length > 0;
 
     const tick = (now) => {
       const dt = Math.min(0.1, Math.max(0, (now - lastPerf) / 1000)) * previewSpeed;
@@ -2028,6 +2123,16 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
 
       const vid = videoRef.current;
       const curT = playheadRef.current;
+
+      if (!hasVisualClockEffects) {
+        if (vid) {
+          playheadRef.current = vid.currentTime;
+        }
+        syncLiveAudioAt(playheadRef.current, true);
+        rafId = requestAnimationFrame(tick);
+        return;
+      }
+
       const mapped = mapTimelineToSourceClient(curT, normalizedFreezes);
 
       if (mapped.isFrozen) {
@@ -2039,6 +2144,7 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
         playheadRef.current = nextT;
         setPlayheadSec(nextT);
         setSmoothTimeSec(nextT);
+        syncLiveAudioAt(nextT, true);
 
         // Exiting freeze window -> resume <video> seamlessly
         if (nextT >= mapped.freeze.endSec && vid) {
@@ -2046,8 +2152,9 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
           vid.play().catch(() => {});
         }
         if (nextT >= totalTimelineDur) {
+          isVideoPlayingRef.current = false;
           setIsVideoPlaying(false);
-          masterAudioRef.current?.pause();
+          audioEngineRef.current?.pauseAll();
           return;
         }
       } else if (vid) {
@@ -2062,20 +2169,24 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
           playheadRef.current = nextFreeze.startSec;
           setPlayheadSec(nextFreeze.startSec);
           setSmoothTimeSec(nextFreeze.startSec);
+          syncLiveAudioAt(nextFreeze.startSec, true);
         } else if (vid.ended && curT < totalTimelineDur - 0.05) {
           // Handle freeze placed right at the very end of the video
           const adv = Math.min(totalTimelineDur, curT + dt);
           playheadRef.current = adv;
           setPlayheadSec(adv);
           setSmoothTimeSec(adv);
+          syncLiveAudioAt(adv, true);
           if (adv >= totalTimelineDur) {
+            isVideoPlayingRef.current = false;
             setIsVideoPlaying(false);
-            masterAudioRef.current?.pause();
+            audioEngineRef.current?.pauseAll();
             return;
           }
         } else {
           playheadRef.current = nextT;
           setSmoothTimeSec(nextT);
+          syncLiveAudioAt(nextT, true);
         }
       }
 
@@ -3260,18 +3371,6 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
                       )}
                     </button>
                   </div>
-
-                  {/* Hidden synchronized voiceover track during Timeline Preview */}
-                  {previewMode === 'sync' && project.hasMasterVoiceMp3 && (
-                    <audio
-                      key={`mvoice-${project.id}-${project.masterVoiceVersion || mediaVersionRef.current}`}
-                      ref={masterAudioRef}
-                      preload="auto"
-                      src={withAuthCode(
-                        `/api/video-projects/${project.id}/master-voice.mp3?v=${project.masterVoiceVersion || mediaVersionRef.current}`
-                      )}
-                    />
-                  )}
                 </div>
               </div>
             </div>
@@ -3861,13 +3960,13 @@ export default function VideoStudioTab({ bootstrap, isActive = true }) {
                       Tải MP4
                     </a>
                   )}
-                  {project.hasMasterVoiceMp3 && (
+                  {(project.hasMasterVoiceMp3 || segSummary.ready > 0) && (
                     <a
                       href={withAuthCode(
-                        `/api/video-projects/${project.id}/master-voice.mp3?download=1&v=${project.masterVoiceVersion || mediaVersionRef.current}`
+                        `/api/video-projects/${project.id}/master-voice.mp3?download=1`
                       )}
                       className="inline-flex items-center gap-1 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs px-2 py-1.5 rounded-lg transition"
-                      title="Tải riêng file âm thanh đã khớp mốc giờ"
+                      title="Tải riêng file âm thanh đã khớp mốc giờ (tự ghép mới nếu vừa chỉnh timeline)"
                     >
                       <FileAudio className="w-3.5 h-3.5" />
                       MP3

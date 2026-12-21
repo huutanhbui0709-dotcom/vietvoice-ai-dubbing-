@@ -133,6 +133,7 @@ db.exec(`
     locked_model_id TEXT DEFAULT '',
     master_voice_wav TEXT DEFAULT '',
     master_voice_mp3 TEXT DEFAULT '',
+    master_voice_dirty INTEGER NOT NULL DEFAULT 0,
     output_mp4 TEXT DEFAULT '',
     output_srt TEXT DEFAULT '',
     output_size_bytes INTEGER DEFAULT 0,
@@ -158,6 +159,9 @@ if (!vpCols.some((c) => c.name === 'workspace_id')) {
 }
 if (!vpCols.some((c) => c.name === 'is_shared')) {
   db.exec(`ALTER TABLE video_projects ADD COLUMN is_shared INTEGER NOT NULL DEFAULT 0;`);
+}
+if (!vpCols.some((c) => c.name === 'master_voice_dirty')) {
+  db.exec(`ALTER TABLE video_projects ADD COLUMN master_voice_dirty INTEGER NOT NULL DEFAULT 0;`);
 }
 const jobCols = db.prepare('PRAGMA table_info(jobs)').all();
 if (!jobCols.some((c) => c.name === 'workspace_id')) {
