@@ -112,10 +112,6 @@ echo   (Giu cua so nay mo khi su dung. Nhan Ctrl+C de tat server)
 echo ============================================================
 echo.
 
-if not "%AUTOSTART%"=="1" (
-  start "" cmd /c "timeout /t 2 /nobreak >nul && start http://%MDNS_HOST%:%PORT%"
-)
-
 :run_server
 "%NODE_EXE%" server\index.js
 if "%errorlevel%"=="42" (
