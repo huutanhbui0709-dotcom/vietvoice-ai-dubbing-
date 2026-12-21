@@ -14,10 +14,30 @@ where git >nul 2>&1
 if errorlevel 1 goto :after_git_pull
 echo [Git] Dang kiem tra cap nhat tu GitHub...
 git pull --ff-only
-"%~f0" --pulled
+"%~f0" --pulled %*
 exit /b %errorlevel%
 
 :after_git_pull
+set "AUTOSTART=0"
+set "SLIM_MODE=0"
+:parse_args
+if "%~1"=="" goto :args_done
+if /i "%~1"=="--autostart" set "AUTOSTART=1"
+if /i "%~1"=="--slim" set "SLIM_MODE=1"
+shift
+goto :parse_args
+:args_done
+
+rem Tat che do QuickEdit de click chuot nham vao cua so den khong bao gio treo server
+if exist "%~dp0scripts\disable-quickedit.ps1" (
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\disable-quickedit.ps1"
+)
+
+if "%SLIM_MODE%"=="1" (
+  if exist "%~dp0scripts\slim-processes.ps1" (
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\slim-processes.ps1"
+  )
+)
 rem Tu dong mo cong Firewall (TCP %PORT% + mDNS UDP 5353) neu dang chay quyen Admin
 net session >nul 2>&1
 if not errorlevel 1 (
@@ -92,7 +112,9 @@ echo   (Giu cua so nay mo khi su dung. Nhan Ctrl+C de tat server)
 echo ============================================================
 echo.
 
-start "" cmd /c "timeout /t 2 /nobreak >nul && start http://%MDNS_HOST%:%PORT%"
+if not "%AUTOSTART%"=="1" (
+  start "" cmd /c "timeout /t 2 /nobreak >nul && start http://%MDNS_HOST%:%PORT%"
+)
 
 :run_server
 "%NODE_EXE%" server\index.js
